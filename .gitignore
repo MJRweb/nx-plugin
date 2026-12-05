@@ -28,3 +28,11 @@ YSUGALL_DUMP.log
 # OS
 Thumbs.db
 desktop.ini
+
+# 鍒嗗彂鍖呴噷鐨勪簩杩涘埗瑕佷繚鐣?
+!dist/**
+!dist/**/*.dll
+!dist/**/*.zip
+
+# 内部交接文档
+HANDOFF.md

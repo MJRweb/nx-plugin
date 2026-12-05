@@ -2,88 +2,84 @@
 
 Siemens NX 2312 的 C++ 二次开发工作区。
 
-目标：把「在 NX 里点几下才能做完的重复操作」变成一键执行的 add-in。
-
 > 本项目与 Siemens 无关，不含任何 Siemens 代码或文档。使用需自行持有 NX 有效许可证。
 
 ## 当前状态
 
 | 项 | 状态 |
 |---|---|
-| 构建链 | ✅ 已通 |
-| 运行时加载 | ✅ 在 NX 2312 内实测通过 |
-| 业务插件 | ⏳ 等需求 |
+| 构建链 | ✅ |
+| NX 内加载 | ✅ |
+| 夹持凸台生成器 | ✅ 3/3 实测通过 |
+| 参数化 | ✅ 从 NX 表达式读 |
+| 选面定位 | ⚠️ 见下方说明 |
 
-**已验证的能力**（`src/probe/nx_probe.cpp` 实测输出）：
+## 插件：nx_chuck
+
+在毛坯上批量生成夹持凸台。两种截面：
+
+- **矩形** — `BlockFeatureBuilder`，快
+- **燕尾** — `ExtrudeBuilder` + 梯形截面，带倒扣
+
+### 参数（NX 表达式，首次运行自动创建）
+
+| 表达式 | 默认 | 含义 |
+|---|---|---|
+| `CHUCK_MODE` | 2 | 1 = 矩形，2 = 燕尾 |
+| `CHUCK_COUNT` | 3 | 数量 |
+| `CHUCK_WTOP` | 20 | 顶宽（贴零件那一面） |
+| `CHUCK_WBOT` | 30 | 底宽（仅燕尾） |
+| `CHUCK_H` | 10 | 高度 |
+| `CHUCK_L` | 40 | 沿 Y 长度 |
+| `CHUCK_MARGIN` | 0 | 两端留边 0~0.4 |
+
+改完表达式重跑即可，不用重编译。
+
+### 选面定位
+
+运行时读 NX 的**当前选择列表**：
+
+- 选中的是**面** → 按该面法向定位（只支持 ±Z 水平面）
+- 没选 / 选的不是面 → 回退到零件包围盒
+
+> ⚠️ 已知问题：当前只识别 `UF_face_type`。如果用户在图形区整体选中了实体（body），会判定失败并回退包围盒。下一版会加"选体时自动找最低水平面"。
+
+### 几何约定
 
 ```
-=== NXOpen C++ smoke test ===
-MSVC toolchain, libnxopencpp + libufun linked and callable.
-first part: 2312-ZY
+截面画在 XZ 平面（y 固定）
+梯形：顶面贴 baseZ，底面在 baseZ + dirZ*h
+拉伸方向固定为 Y（与截面法向一致）
 ```
 
-最后一行证明四件事全部成立：
-
-1. `NXOpen::Session::GetSession()` 拿到单例
-2. `Session::Parts()` 返回 `PartCollection`
-3. `PartCollection::iterator` 遍历成功
-4. `BasePart::Leaf()` 读取零件名成功
-
-## 环境
-
-| 组件 | 要求 |
-|---|---|
-| NX | 2312（`%NX_HOME%`，须含 `UGOPEN\libnxopencpp.lib`） |
-| C++ 头文件 | `%NX_HOME%\UGOPEN\NXOpen\*.hxx` |
-| 导入库 | `%NX_HOME%\UGOPEN\libnxopencpp.lib`、`libufun.lib` |
-| 编译器 | MSVC v143（VS2022），x64 |
-| CRT | `/MD`（与 NX 一致，`/MDd` 会链接失败） |
+**注意**：拉伸方向必须是 Y。把方向改成 Z 会导致「截面与方向不兼容」——因为截面法向是 Y。
 
 ## 构建
-
-先设两个环境变量：
 
 ```bat
 setx NX_HOME "D:\Siemens\NX2312"
 setx VS_HOME "C:\Program Files\Microsoft Visual Studio\2022\Community"
+
+scripts\build-chuck.bat
 ```
 
-然后：
+产物：`build\nx_chuck.dll`
 
-```bat
-scripts\build-probe.bat
-```
+## 在 NX 中运行
 
-产物：`build\nx_probe.dll`
-
-> 换 NX 版本必须重新编译 —— `libnxopencpp.lib` 的导出符号随版本变化。
-
-## 在 NX 中加载
-
-1. 打开任意零件
-2. `Ctrl+U`（等价 `文件 → 执行 → NX Open`）
-3. 在文件名栏**粘贴完整路径**，点确定
-
-> 不要双击 dll —— Windows 会尝试用关联程序打开它，而不是加载到 NX。
-
-4. `Ctrl+G` 打开信息窗口看输出
+1. 打开有实体的零件
+2. `Ctrl+U` 选 `build\nx_chuck.dll`
+3. `Ctrl+G` 看信息窗口
 
 ## 目录
 
 ```
-src/probe/        冒烟测试（验证工具链，不是业务功能）
+src/probe/        冒烟测试（验证工具链）
+src/chuck_pad/    夹持凸台生成器
 scripts/          构建脚本
 docs/             环境与 API 记录
 build/            编译产物（git 忽略）
 ```
-
-## 计划
-
-- [x] 工具链打通
-- [x] NX 内运行时验证
-- [ ] 第一个业务插件
-- [ ] 带 Block UI Styler 对话框的版本
-- [ ] 批量处理入口（遍历目录 / 批量导出）
 
 ## 许可
 

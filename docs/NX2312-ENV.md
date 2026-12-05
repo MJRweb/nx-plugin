@@ -68,6 +68,53 @@ extern "C" void ufusr(char* param, int* retcod, int param_len);
 
 NX 用动态 CRT，`/MDd` 在链接阶段就会失败。
 
+### 7. C++ 库是按模块拆开的 —— 最容易卡住的一条
+
+`libnxopencpp.lib` 只有基础类（Session / Part / Body / NXObject）。**一用 Features 就链接失败**：
+
+```
+error LNK2019: 无法解析的外部符号
+  NXOpen::Features::FeatureCollection::CreateBlockFeatureBuilder(...)
+  NXOpen::Features::FeatureBuilder::CommitFeature(...)
+```
+
+NX 2312 把 API 拆成 **67 个 `libnxopencpp_*.lib`**：
+
+| 库 | 内容 | 大小 |
+|---|---|---|
+| `libnxopencpp.lib` | 基础：Session / Part / Body / NXObject | 5.4 MB |
+| `libnxopencpp_features.lib` | **全部 Features 和 Builder** | 15.5 MB |
+| `libnxopencpp_geometricutilities.lib` | Limits / Section / Direction | 2.2 MB |
+| `libnxopencpp_assemblies.lib` | 装配 | 1.0 MB |
+| `libnxopencpp_cam.lib` | 加工 | 7.6 MB |
+| `libnxopencpp_tooling.lib` | 工装 | 5.6 MB |
+| … | 还有 60 多个 | |
+
+**找符号的正确方法**：
+
+```bat
+findstr /C:"CreateBlockFeatureBuilder" "%NX_HOME%\UGOPEN\*.lib"
+```
+
+只会命中 `libnxopencpp_features.lib`。**不要靠猜，直接搜。**
+
+最小的 Features 插件链接行：
+
+```bat
+libnxopencpp.lib libnxopencpp_features.lib libnxopencpp_geometricutilities.lib libufun.lib
+```
+
+### 8. 源文件带中文注释要加 `/utf-8`
+
+MSVC 默认按系统代码页（936/GBK）读源文件。UTF-8 的中文注释会被错误解码，导致后续代码解析错乱——报的是一堆莫名其妙的 `C2460`、`C2059`、`C1075`，看起来像语法错误，其实是编码问题。
+
+```
+C4819: 该文件包含不能在当前代码页(936)中表示的字符
+```
+
+**加 `/utf-8` 编译选项即可。**
+
+
 ## 编译命令（最小可用）
 
 ```bat
