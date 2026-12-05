@@ -12,7 +12,53 @@ Siemens NX 2312 的 C++ 二次开发工作区。
 |---|---|
 | 构建链 | ✅ 已通 |
 | 运行时加载 | ✅ 在 NX 2312 内实测通过 |
-| 业务插件 | ⏳ 等需求 |
+| 第一个插件：夹持凸台 | ✅ 编译通过（待 NX 内实测） |
+
+## 插件一：夹持凸台生成器（`nx_chuck_pad`）
+
+在毛坯上沿 X 方向生成一排矩形凸台，用于五轴加工的夹持位——让刀具能避开夹爪，同时保证零件在加工中被可靠固定。
+
+**v0.1 能力**
+
+- 参数化：数量、宽、长、高、间距、XYZ 起点（目前硬编码在 `src/chuck_pad/nx_chuck_pad.cpp` 的 `kParams`）
+- 自动选取工作部件的第一个实体作为布尔目标
+- 逐个 `BlockFeatureBuilder` + `Unite`，失败不中断，最后汇总
+
+**用到的 API**
+
+```cpp
+NXOpen::Part* part = session->Parts()->Work();
+NXOpen::Features::FeatureCollection* feats = part->Features();
+
+NXOpen::Features::BlockFeatureBuilder* b = feats->CreateBlockFeatureBuilder(NULL);
+b->SetOriginAndLengths(NXOpen::Point3d(x, y, z), "20", "40", "10");
+b->SetBooleanOperationAndTarget(NXOpen::Features::Feature::BooleanTypeUnite, target);
+NXOpen::Features::Feature* f = b->CommitFeature();
+b->Destroy();
+```
+
+**构建**
+
+```bat
+scripts\build-chuck-pad.bat
+```
+
+**跑法**：NX 里 `Ctrl+U` 选 `build\nx_chuck_pad.dll`，信息窗口会打印每个凸台的坐标。
+
+**已知限制**
+
+- 只有直边（矩形），燕尾还没做
+- 坐标以 WCS 原点为基准，没有做面选择
+- 参数不能交互修改，要改代码重编译
+
+**下一步**
+
+- [ ] 燕尾截面（梯形拉伸，`ExtrudeBuilder` + Draft）
+- [ ] 选面定位（`UF_UI_select_with_single_dialog` 取面法向与原点）
+- [ ] 参数从 NX 表达式读，或做 Block UI Styler 对话框
+
+## 冒烟测试：`nx_probe`
+
 
 **已验证的能力**（`src/probe/nx_probe.cpp` 实测输出）：
 
