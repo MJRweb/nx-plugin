@@ -4,6 +4,8 @@ Siemens NX 2312 的 C++ 二次开发工作区。
 
 目标：把「在 NX 里点几下才能做完的重复操作」变成一键执行的 add-in。
 
+> 本项目与 Siemens 无关，不含任何 Siemens 代码或文档。使用需自行持有 NX 有效许可证。
+
 ## 当前状态
 
 | 项 | 状态 |
@@ -29,22 +31,32 @@ first part: 2312-ZY
 
 ## 环境
 
-| 组件 | 版本 / 路径 |
+| 组件 | 要求 |
 |---|---|
-| NX | 2312 — `D:\rj\ug2312` |
-| C++ 头文件 | `UGOPEN\NXOpen\*.hxx`（11,344 个） |
-| 导入库 | `UGOPEN\libnxopencpp.lib`、`libufun.lib` |
-| 编译器 | MSVC 19.44.35230（VS2022 v143） |
-| 目标架构 | x64 |
+| NX | 2312（`%NX_HOME%`，须含 `UGOPEN\libnxopencpp.lib`） |
+| C++ 头文件 | `%NX_HOME%\UGOPEN\NXOpen\*.hxx` |
+| 导入库 | `%NX_HOME%\UGOPEN\libnxopencpp.lib`、`libufun.lib` |
+| 编译器 | MSVC v143（VS2022），x64 |
 | CRT | `/MD`（与 NX 一致，`/MDd` 会链接失败） |
 
 ## 构建
+
+先设两个环境变量：
+
+```bat
+setx NX_HOME "D:\Siemens\NX2312"
+setx VS_HOME "C:\Program Files\Microsoft Visual Studio\2022\Community"
+```
+
+然后：
 
 ```bat
 scripts\build-probe.bat
 ```
 
 产物：`build\nx_probe.dll`
+
+> 换 NX 版本必须重新编译 —— `libnxopencpp.lib` 的导出符号随版本变化。
 
 ## 在 NX 中加载
 
@@ -69,17 +81,10 @@ build/            编译产物（git 忽略）
 
 - [x] 工具链打通
 - [x] NX 内运行时验证
-- [ ] 第一个业务插件（需求待定）
+- [ ] 第一个业务插件
 - [ ] 带 Block UI Styler 对话框的版本
 - [ ] 批量处理入口（遍历目录 / 批量导出）
 
-## 备查
+## 许可
 
-NXOpen API 的完整索引在本地已建好（139,184 个成员），可通过 MCP 工具查询：
-
-- `get_class` — 查类定义与全部成员
-- `get_member` — 查单个方法的精确签名
-- `search_api` — 自然语言检索（建议英文查询）
-- `find_builder` — 找 Builder 类
-
-比翻 `NXOpen.xml` 快得多。
+MIT，见 [LICENSE](LICENSE)。
