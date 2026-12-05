@@ -1,0 +1,30 @@
+# MSVC
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.idb
+*.res
+
+# Build output
+build/
+out/
+
+# Binaries
+*.dll
+*.exe
+
+# NX / journal artefacts
+*.log
+*.err
+YSUGALL_DUMP.log
+
+# Editor
+.vs/
+.vscode/
+*.user
+
+# OS
+Thumbs.db
+desktop.ini
