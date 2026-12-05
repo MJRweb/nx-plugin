@@ -128,6 +128,17 @@ namespace {
     return std::string(buf);
   }
 
+  bool SetFormula(NXOpen::Part* part, const char* name, const char* formula)
+  {
+    try
+    {
+      NXOpen::Expression* e = part->Expressions()->FindObject(name);
+      if (!e) return false;
+      e->SetFormula(formula);
+      return true;
+    }
+    catch (...) { return false; }
+  }
   double GetOrCreate(NXOpen::Part* part, const char* name, const char* defFormula,
                      int& createdCount)
   {
@@ -142,6 +153,24 @@ namespace {
       const std::string decl = std::string(name) + " = " + defFormula;
       try { e = exprs->CreateSystemExpression(decl.c_str()); ++createdCount; }
       catch (...) { e = NULL; }
+    }
+    else
+    {
+      // 自愈：表达式存在但公式为空（常见于中途失败留下的空壳），补回默认值
+      bool empty = false;
+      try
+      {
+        NXOpen::NXString f = e->GetFormula();
+        const char* t = f.GetText();
+        empty = (t == NULL || t[0] == '\0');
+      }
+      catch (...) { empty = true; }
+
+      if (empty)
+      {
+        try { e->SetFormula(defFormula); ++createdCount; }
+        catch (...) {}
+      }
     }
     if (!e) return std::atof(defFormula);
     try { return e->Value(); } catch (...) { return std::atof(defFormula); }
@@ -445,6 +474,94 @@ namespace {
       return false;
     }
   }
+  // 自测：设 undo 基准 → 依次测 0/30/90 度 → 每次撤销 → 最后整体回退到测试前
+  void RunSelfTest(NXOpen::Session* session, NXOpen::Part* part,
+                   NXOpen::Body* target, NXOpen::ListingWindow* lw)
+  {
+    const char* kNames[] = {
+      "CHUCK_MODE","CHUCK_COUNT","CHUCK_WTOP","CHUCK_WBOT","CHUCK_H",
+      "CHUCK_L","CHUCK_MARGIN","CHUCK_PICK_FACE","CHUCK_FLIP",
+      "CHUCK_BOOLEAN","CHUCK_ANGLE","CHUCK_SELFTEST"
+    };
+    const int kNum = 12;
+
+    std::string orig[12];
+    for (int i = 0; i < kNum; ++i)
+    {
+      try
+      {
+        NXOpen::Expression* e = part->Expressions()->FindObject(kNames[i]);
+        if (e) orig[i] = e->GetFormula().GetText();
+      }
+      catch (...) {}
+    }
+
+    const NXOpen::Session::UndoMarkId markBase = session->SetUndoMark(
+        NXOpen::Session::MarkVisibilityInvisible, "chuck_selftest_base");
+
+    // 强制走包围盒、不布尔，避免弹窗和布尔噪声
+    SetFormula(part, "CHUCK_PICK_FACE", "0");
+    SetFormula(part, "CHUCK_BOOLEAN",  "0");
+    SetFormula(part, "CHUCK_COUNT",    "3");
+
+    double bbox[6] = { 0, 0, 0, 0, 0, 0 };
+    if (UF_MODL_ask_bounding_box(target->Tag(), bbox) != 0)
+    {
+      if (lw) lw->WriteLine("selftest: bounding box failed");
+      return;
+    }
+
+    const double angles[] = { 0.0, 30.0, 90.0 };
+    for (int a = 0; a < 3; ++a)
+    {
+      SetFormula(part, "CHUCK_ANGLE", num(angles[a]).c_str());
+
+      const NXOpen::Session::UndoMarkId markCase = session->SetUndoMark(
+          NXOpen::Session::MarkVisibilityInvisible, "chuck_selftest_case");
+
+      const ChuckParams p = ReadParams(part, lw);
+
+      Frame f;
+      BuildFrameFromBoundingBox(bbox, f);
+      RotateFrameAroundNormal(f, p.angle);
+
+      const double spanU = f.uMax - f.uMin;
+      const double slot  = spanU / p.count;
+      const double startU = f.uMin + slot / 2.0;
+
+      int ok = 0;
+      for (int i = 0; i < p.count; ++i)
+      {
+        std::string err;
+        if (MakeDovetail(part, target, f, startU + i * slot,
+                         p.wTop, p.wBot, p.length, p.height, false, err))
+          ++ok;
+        else if (lw)
+          lw->WriteLine((std::string("  case fail: ") + err).c_str());
+      }
+
+      if (lw)
+      {
+        lw->WriteLine((std::string("selftest angle=") + num(angles[a]) +
+            "  u=(" + num(f.u.X) + "," + num(f.u.Y) + "," + num(f.u.Z) + ")" +
+            "  v=(" + num(f.v.X) + "," + num(f.v.Y) + "," + num(f.v.Z) + ")" +
+            "  created=" + num(ok) + "/" + num(p.count)).c_str());
+      }
+
+      session->UndoToMark(markCase, "chuck_selftest_case");
+    }
+
+    // 整体回退到测试前（连同表达式改动一起撤销）
+    session->UndoToMark(markBase, "chuck_selftest_base");
+
+    // 保险：把表达式显式写回原值
+    for (int i = 0; i < kNum; ++i)
+    {
+      if (!orig[i].empty()) SetFormula(part, kNames[i], orig[i].c_str());
+    }
+
+    if (lw) lw->WriteLine("selftest: DONE, model and expressions restored");
+  }
 }
 
 extern "C" void ufusr(char* param, int* retcod, int param_len)
@@ -465,7 +582,19 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   NXOpen::Body* target = FirstSolidBody(part);
   if (!target) { if (lw) lw->WriteLine("nx_chuck: no solid body"); if (retcod) *retcod = 1; return; }
 
-  if (lw) lw->WriteLine("=== nx_chuck v0.7 (any face, rotatable frame, optional boolean) ===");
+  if (lw) lw->WriteLine("=== nx_chuck v0.8 (any face, rotatable frame, selftest) ===");
+
+  {
+    int stCreated = 0;
+    const int selftest = (int)(GetOrCreate(part, "CHUCK_SELFTEST", "0", stCreated) + 0.5);
+    if (selftest != 0)
+    {
+      if (lw) lw->WriteLine("selftest mode: will restore the model when finished");
+      RunSelfTest(session, part, target, lw);
+      if (retcod) *retcod = 0;
+      return;
+    }
+  }
 
   const ChuckParams p = ReadParams(part, lw);
 
@@ -514,6 +643,7 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   {
     lw->WriteLine((std::string("mode=") + (p.mode == ModeDovetail ? "dovetail" : "rect") +
         "  src=" + (fromFace ? "face" : "bbox") +
+        "  angle=" + num(p.angle) +
         "  boolean=" + (p.doBoolean ? "unite" : "off") +
         "  slot=" + num(slot) + "  count=" + num(n)).c_str());
   }
