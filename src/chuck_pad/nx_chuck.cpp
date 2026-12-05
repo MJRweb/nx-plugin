@@ -98,8 +98,10 @@ namespace {
     NXOpen::Point3d  origin;
     NXOpen::Vector3d n, u, v;
     double uMin, uMax, vMin, vMax;
+    double box[6];          // 面/体的轴对齐包围盒，旋转后重新投影用
     bool   valid;
-    Frame() : uMin(0), uMax(0), vMin(0), vMax(0), valid(false) {}
+    Frame() : uMin(0), uMax(0), vMin(0), vMax(0), valid(false)
+    { box[0]=box[1]=box[2]=box[3]=box[4]=box[5]=0.0; }
   };
 
   NXOpen::Point3d Pt(const Frame& f, double du, double dn, double dv)
@@ -116,6 +118,7 @@ namespace {
     double wTop, wBot, height, length, margin;
     PadMode mode;
     int    pickFace, flip, doBoolean;
+    double angle;   // 面内旋转角（度），绕法向
   };
 
   std::string num(double v)
@@ -149,7 +152,7 @@ namespace {
     ChuckParams p;
     p.count = 3; p.wTop = 20.0; p.wBot = 30.0; p.height = 10.0;
     p.length = 40.0; p.margin = 0.0; p.mode = ModeDovetail;
-    p.pickFace = 1; p.flip = 0; p.doBoolean = 0;
+    p.pickFace = 1; p.flip = 0; p.doBoolean = 0; p.angle = 0.0;
 
     int created = 0;
     p.count     = (int)(GetOrCreate(part, "CHUCK_COUNT",     "3",  created) + 0.5);
@@ -161,6 +164,7 @@ namespace {
     p.pickFace  = (int)(GetOrCreate(part, "CHUCK_PICK_FACE", "1", created) + 0.5);
     p.flip      = (int)(GetOrCreate(part, "CHUCK_FLIP",      "0", created) + 0.5);
     p.doBoolean = (int)(GetOrCreate(part, "CHUCK_BOOLEAN",   "0", created) + 0.5);
+    p.angle     = GetOrCreate(part, "CHUCK_ANGLE",     "0",  created);
     p.mode = ((int)(GetOrCreate(part, "CHUCK_MODE", "2", created) + 0.5) == 1)
              ? ModeRect : ModeDovetail;
 
@@ -251,6 +255,7 @@ namespace {
 
     f.origin = NXOpen::Point3d(fpt[0] + n.X * t, fpt[1] + n.Y * t, fpt[2] + n.Z * t);
     f.n = n; f.u = u; f.v = v; f.valid = true;
+    for (int i = 0; i < 6; ++i) f.box[i] = fbox[i];
     ProjectBoxToFrame(fbox, f);
 
     if (lw)
@@ -274,6 +279,24 @@ namespace {
     f.uMin = bbox[0] - f.origin.X; f.uMax = bbox[3] - f.origin.X;
     f.vMin = bbox[1] - f.origin.Y; f.vMax = bbox[4] - f.origin.Y;
     f.valid = true;
+    for (int i = 0; i < 6; ++i) f.box[i] = bbox[i];
+  }
+
+  // 绕法向旋转 u/v（面内转角），旋转后按新轴重新投影包围盒
+  void RotateFrameAroundNormal(Frame& f, double deg)
+  {
+    if (std::fabs(deg) < 1e-9 || !f.valid) return;
+
+    const double th = deg * 3.14159265358979323846 / 180.0;
+    const double c  = std::cos(th);
+    const double s  = std::sin(th);
+    const NXOpen::Vector3d u0 = f.u;
+    const NXOpen::Vector3d v0 = f.v;
+
+    f.u = Unit(V(u0.X * c + v0.X * s, u0.Y * c + v0.Y * s, u0.Z * c + v0.Z * s));
+    f.v = Unit(V(-u0.X * s + v0.X * c, -u0.Y * s + v0.Y * c, -u0.Z * s + v0.Z * c));
+
+    ProjectBoxToFrame(f.box, f);
   }
 
   bool PickPlanarFaceByDialog(NXOpen::ListingWindow* lw, tag_t& outFace)
@@ -442,7 +465,7 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   NXOpen::Body* target = FirstSolidBody(part);
   if (!target) { if (lw) lw->WriteLine("nx_chuck: no solid body"); if (retcod) *retcod = 1; return; }
 
-  if (lw) lw->WriteLine("=== nx_chuck v0.6 (extrude first, boolean optional) ===");
+  if (lw) lw->WriteLine("=== nx_chuck v0.7 (any face, rotatable frame, optional boolean) ===");
 
   const ChuckParams p = ReadParams(part, lw);
 
@@ -468,6 +491,18 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   {
     BuildFrameFromBoundingBox(bbox, frame);
     if (lw) lw->WriteLine("frame: bounding box, n=(0,0,-1) u=(1,0,0) v=(0,1,0)");
+  }
+
+  // 面内旋转：CHUCK_ANGLE（度），绕法向转 u/v。0 = 自动正交基准
+  if (std::fabs(p.angle) > 1e-9)
+  {
+    RotateFrameAroundNormal(frame, p.angle);
+    if (lw)
+    {
+      lw->WriteLine((std::string("frame: rotated ") + num(p.angle) + " deg  u=(" +
+          num(frame.u.X) + "," + num(frame.u.Y) + "," + num(frame.u.Z) + ")  v=(" +
+          num(frame.v.X) + "," + num(frame.v.Y) + "," + num(frame.v.Z) + ")").c_str());
+    }
   }
 
   const double spanU = frame.uMax - frame.uMin;
