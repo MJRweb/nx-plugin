@@ -43,6 +43,8 @@
 #include <NXOpen/BasePart.hxx>
 #include <NXOpen/Body.hxx>
 #include <NXOpen/BodyCollection.hxx>
+#include <NXOpen/Face.hxx>
+#include <NXOpen/NXObjectManager.hxx>
 #include <NXOpen/Expression.hxx>
 #include <NXOpen/ExpressionCollection.hxx>
 #include <NXOpen/CurveCollection.hxx>
@@ -147,33 +149,39 @@ namespace {
     return NULL;
   }
 
-  // 读取用户当前选中的面（在 NX 图形区先点选，再运行本插件）。
-  // 不做弹窗：UF_UI_select_with_single_dialog 在无自定义过滤器时会退化成「按名称选择」，
-  // 反而干扰流程。这里直接消费已有选择，零交互。
-  bool UseSelectedPlanarFace(NXOpen::ListingWindow* lw, double& planeZ, double& dirZ)
+  // 选择过滤器：只允许选面
+  int InitSelectFace(UF_UI_selection_p_t select, void* /*userData*/)
   {
-    int    count   = 0;
-    tag_t* objects = NULL;
+    UF_UI_mask_t mask;
+    mask.object_type    = UF_face_type;
+    mask.object_subtype = UF_all_subtype;
+    mask.solid_type     = 0;
+    const int rc = UF_UI_set_sel_mask(
+        select, UF_UI_SEL_MASK_CLEAR_AND_ENABLE_SPECIFIC, 1, &mask);
+    return (rc == 0) ? UF_UI_SEL_SUCCESS : UF_UI_SEL_FAILURE;
+  }
 
-    if (UF_UI_ask_global_sel_object_list(&count, &objects) != 0 || objects == NULL || count <= 0)
-    {
-      if (lw) lw->WriteLine("selection: nothing selected, falling back to bounding box");
-      return false;
-    }
+  // 弹窗让用户点一个水平面。
+  // 注意：UF_UI_ask_global_sel_object_list 在 Ctrl+U 运行的 add-in 里读不到
+  // 图形区的交互选择（那个列表只绑在正式命令的选择对话框上），所以必须弹窗。
+  bool PickPlanarFaceByDialog(NXOpen::ListingWindow* lw, double& planeZ, double& dirZ)
+  {
+    tag_t  face   = NULL_TAG;
+    int    response = 0;
+    double cursor[3] = { 0, 0, 0 };
+    tag_t  view   = NULL_TAG;
 
-    // 只取第一个是面的对象
-    tag_t face = NULL_TAG;
-    for (int i = 0; i < count; ++i)
-    {
-      int type = 0, subtype = 0;
-      UF_OBJ_ask_type_and_subtype(objects[i], &type, &subtype);
-      if (type == UF_face_type) { face = objects[i]; break; }
-    }
-    UF_free(objects);
+    const int rc = UF_UI_select_with_single_dialog(
+        (char*)"Select a horizontal planar face (pads grow away from it)",
+        (char*)"Chuck Pad",
+        UF_UI_SEL_SCOPE_WORK_PART,
+        InitSelectFace,
+        NULL,
+        &response, &face, cursor, &view);
 
-    if (face == NULL_TAG)
+    if (rc != 0 || response != UF_UI_OBJECT_SELECTED || face == NULL_TAG)
     {
-      if (lw) lw->WriteLine("selection: no face among the selected objects, using bounding box");
+      if (lw) lw->WriteLine("pick: cancelled -> bounding box");
       return false;
     }
 
@@ -184,13 +192,13 @@ namespace {
     if (UF_MODL_ask_face_data(face, &ftype, fpt, fdir, fbox,
                               &radius, &radData, &normDir) != 0)
     {
-      if (lw) lw->WriteLine("selection: UF_MODL_ask_face_data failed, using bounding box");
+      if (lw) lw->WriteLine("pick: UF_MODL_ask_face_data failed -> bounding box");
       return false;
     }
 
-    if (ftype != 22)   // 22 = bounded plane
+    if (ftype != 22)
     {
-      if (lw) lw->WriteLine("selection: only planar faces are supported, using bounding box");
+      if (lw) lw->WriteLine("pick: not a planar face -> bounding box");
       return false;
     }
 
@@ -199,15 +207,14 @@ namespace {
     else if (nz < -0.9) { dirZ = -1.0; planeZ = fbox[2]; }
     else
     {
-      if (lw) lw->WriteLine("selection: only horizontal faces supported (normal must be +/-Z), using bounding box");
+      if (lw) lw->WriteLine("pick: only horizontal faces supported (normal +/-Z) -> bounding box");
       return false;
     }
 
     if (lw)
     {
-      const std::string msg =
-          std::string("selection: plane z=") + num(planeZ) +
-          "  dir=" + (dirZ > 0 ? "+Z" : "-Z");
+      const std::string msg = std::string("pick: plane z=") + num(planeZ) +
+                              "  dir=" + (dirZ > 0 ? "+Z" : "-Z");
       lw->WriteLine(msg.c_str());
     }
     return true;
@@ -335,7 +342,7 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
 
   if (p.pickFace != 0)
   {
-    fromFace = UseSelectedPlanarFace(lw, baseZ, dirZ);
+    fromFace = PickPlanarFaceByDialog(lw, baseZ, dirZ);
   }
 
   double bbox[6] = { 0, 0, 0, 0, 0, 0 };
