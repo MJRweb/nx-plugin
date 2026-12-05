@@ -1,25 +1,32 @@
 //------------------------------------------------------------------------------
-// nx_chuck — 夹持凸台生成器（v0.4：面选择 + 参数化）
+// nx_chuck — 夹持凸台生成器（v0.6：先拉伸、后选择性布尔）
 //
-// 与 v0.3 的区别：
-//   加了一步「选面」。插件弹出选择对话框，用户点一个水平面，
-//   凸台就按这个面排布、沿法向向外生长；取消则回退到包围盒模式。
+// 与 v0.5 的区别：
+//   不再「拉伸时直接求和」。改为：
+//     1. 拉伸成独立实体（BooleanTypeCreate），几何一定落地
+//     2. 再由 CHUCK_BOOLEAN 决定要不要合成一个体
+//       0 = 只拉伸，保留独立体（默认；便于目视检查、手动挑着合）
+//       1 = 拉伸后立刻 Unite 到目标体
 //
-// 界面流程：
-//   1. 弹选择对话框（CHUCK_PICK_FACE = 1 时）
-//   2. 用户点一个平面，或取消
-//   3. 读表达式参数（不存在就自动创建）
-//   4. 按面（或包围盒）排布，生成凸台
+//   好处：布尔失败不会把整个特征回滚——几何已经在模型里了，用户自己在
+//   NX 里选体求和即可。
 //
-// 表达式（首次运行自动创建，之后在 NX 的「表达式」里改）：
+// 坐标系：任意面 → 局部坐标系
+//   n = 面法向（凸台高度方向，贴合面）
+//   u = 排布方向（切向 1）
+//   v = n × u（拉伸方向，与法向垂直）
+//
+// 表达式（首次运行自动创建）：
 //   CHUCK_MODE       1 = 矩形, 2 = 燕尾
 //   CHUCK_COUNT      数量
-//   CHUCK_WTOP       顶宽
+//   CHUCK_WTOP       顶宽（贴面侧）
 //   CHUCK_WBOT       底宽（仅燕尾）
-//   CHUCK_H          高度
-//   CHUCK_L          沿 Y 长度
+//   CHUCK_H          高度（沿 n）
+//   CHUCK_L          长度（沿 v）
 //   CHUCK_MARGIN     两端留边 0~0.4
-//   CHUCK_PICK_FACE  1 = 弹窗选面, 0 = 直接用包围盒
+//   CHUCK_PICK_FACE  1 = 弹窗选面, 0 = 包围盒
+//   CHUCK_FLIP       1 = 沿 -n 生长
+//   CHUCK_BOOLEAN    0 = 只拉伸（默认）, 1 = 拉伸后求和
 //
 // 在 NX 中运行：Ctrl+U 选中本 DLL
 //------------------------------------------------------------------------------
@@ -43,8 +50,6 @@
 #include <NXOpen/BasePart.hxx>
 #include <NXOpen/Body.hxx>
 #include <NXOpen/BodyCollection.hxx>
-#include <NXOpen/Face.hxx>
-#include <NXOpen/NXObjectManager.hxx>
 #include <NXOpen/Expression.hxx>
 #include <NXOpen/ExpressionCollection.hxx>
 #include <NXOpen/CurveCollection.hxx>
@@ -58,6 +63,7 @@
 #include <NXOpen/Features_FeatureCollection.hxx>
 #include <NXOpen/Features_BlockFeatureBuilder.hxx>
 #include <NXOpen/Features_ExtrudeBuilder.hxx>
+#include <NXOpen/Features_BooleanBuilder.hxx>
 #include <NXOpen/GeometricUtilities_Limits.hxx>
 #include <NXOpen/GeometricUtilities_Extend.hxx>
 #include <NXOpen/GeometricUtilities_BooleanOperation.hxx>
@@ -69,16 +75,47 @@ namespace {
 
   enum PadMode { ModeRect, ModeDovetail };
 
+  // ---------- 向量运算（Vector3d 无运算符重载） ----------
+  NXOpen::Vector3d V(double x, double y, double z) { return NXOpen::Vector3d(x, y, z); }
+
+  double Dot(const NXOpen::Vector3d& a, const NXOpen::Vector3d& b)
+  { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
+
+  NXOpen::Vector3d Cross(const NXOpen::Vector3d& a, const NXOpen::Vector3d& b)
+  { return V(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X); }
+
+  double Length(const NXOpen::Vector3d& a) { return std::sqrt(Dot(a, a)); }
+
+  NXOpen::Vector3d Unit(const NXOpen::Vector3d& a)
+  {
+    const double len = Length(a);
+    if (len < 1e-12) return V(0, 0, 0);
+    return V(a.X / len, a.Y / len, a.Z / len);
+  }
+
+  struct Frame
+  {
+    NXOpen::Point3d  origin;
+    NXOpen::Vector3d n, u, v;
+    double uMin, uMax, vMin, vMax;
+    bool   valid;
+    Frame() : uMin(0), uMax(0), vMin(0), vMax(0), valid(false) {}
+  };
+
+  NXOpen::Point3d Pt(const Frame& f, double du, double dn, double dv)
+  {
+    return NXOpen::Point3d(
+        f.origin.X + f.u.X * du + f.n.X * dn + f.v.X * dv,
+        f.origin.Y + f.u.Y * du + f.n.Y * dn + f.v.Y * dv,
+        f.origin.Z + f.u.Z * du + f.n.Z * dn + f.v.Z * dv);
+  }
+
   struct ChuckParams
   {
     int    count;
-    double wTop;
-    double wBot;
-    double height;
-    double length;
-    double margin;
+    double wTop, wBot, height, length, margin;
     PadMode mode;
-    int    pickFace;
+    int    pickFace, flip, doBoolean;
   };
 
   std::string num(double v)
@@ -95,8 +132,7 @@ namespace {
     if (!exprs) return std::atof(defFormula);
 
     NXOpen::Expression* e = NULL;
-    try { e = exprs->FindObject(name); }
-    catch (...) { e = NULL; }
+    try { e = exprs->FindObject(name); } catch (...) { e = NULL; }
 
     if (!e)
     {
@@ -112,16 +148,19 @@ namespace {
   {
     ChuckParams p;
     p.count = 3; p.wTop = 20.0; p.wBot = 30.0; p.height = 10.0;
-    p.length = 40.0; p.margin = 0.0; p.mode = ModeDovetail; p.pickFace = 1;
+    p.length = 40.0; p.margin = 0.0; p.mode = ModeDovetail;
+    p.pickFace = 1; p.flip = 0; p.doBoolean = 0;
 
     int created = 0;
-    p.count  = (int)(GetOrCreate(part, "CHUCK_COUNT",     "3",  created) + 0.5);
-    p.wTop   = GetOrCreate(part, "CHUCK_WTOP",      "20", created);
-    p.wBot   = GetOrCreate(part, "CHUCK_WBOT",      "30", created);
-    p.height = GetOrCreate(part, "CHUCK_H",         "10", created);
-    p.length = GetOrCreate(part, "CHUCK_L",         "40", created);
-    p.margin = GetOrCreate(part, "CHUCK_MARGIN",    "0",  created);
-    p.pickFace = (int)(GetOrCreate(part, "CHUCK_PICK_FACE", "1", created) + 0.5);
+    p.count     = (int)(GetOrCreate(part, "CHUCK_COUNT",     "3",  created) + 0.5);
+    p.wTop      = GetOrCreate(part, "CHUCK_WTOP",      "20", created);
+    p.wBot      = GetOrCreate(part, "CHUCK_WBOT",      "30", created);
+    p.height    = GetOrCreate(part, "CHUCK_H",         "10", created);
+    p.length    = GetOrCreate(part, "CHUCK_L",         "40", created);
+    p.margin    = GetOrCreate(part, "CHUCK_MARGIN",    "0",  created);
+    p.pickFace  = (int)(GetOrCreate(part, "CHUCK_PICK_FACE", "1", created) + 0.5);
+    p.flip      = (int)(GetOrCreate(part, "CHUCK_FLIP",      "0", created) + 0.5);
+    p.doBoolean = (int)(GetOrCreate(part, "CHUCK_BOOLEAN",   "0", created) + 0.5);
     p.mode = ((int)(GetOrCreate(part, "CHUCK_MODE", "2", created) + 0.5) == 1)
              ? ModeRect : ModeDovetail;
 
@@ -149,7 +188,6 @@ namespace {
     return NULL;
   }
 
-  // 选择过滤器：只允许选面
   int InitSelectFace(UF_UI_selection_p_t select, void* /*userData*/)
   {
     UF_UI_mask_t mask;
@@ -161,67 +199,137 @@ namespace {
     return (rc == 0) ? UF_UI_SEL_SUCCESS : UF_UI_SEL_FAILURE;
   }
 
-  // 弹窗让用户点一个水平面。
-  // 注意：UF_UI_ask_global_sel_object_list 在 Ctrl+U 运行的 add-in 里读不到
-  // 图形区的交互选择（那个列表只绑在正式命令的选择对话框上），所以必须弹窗。
-  bool PickPlanarFaceByDialog(NXOpen::ListingWindow* lw, double& planeZ, double& dirZ)
+  void ProjectBoxToFrame(const double box[6], Frame& f)
   {
-    tag_t  face   = NULL_TAG;
-    int    response = 0;
-    double cursor[3] = { 0, 0, 0 };
-    tag_t  view   = NULL_TAG;
-
-    const int rc = UF_UI_select_with_single_dialog(
-        (char*)"Select a horizontal planar face (pads grow away from it)",
-        (char*)"Chuck Pad",
-        UF_UI_SEL_SCOPE_WORK_PART,
-        InitSelectFace,
-        NULL,
-        &response, &face, cursor, &view);
-
-    if (rc != 0 || response != UF_UI_OBJECT_SELECTED || face == NULL_TAG)
+    f.uMin = f.uMax = f.vMin = f.vMax = 0.0;
+    bool first = true;
+    for (int i = 0; i < 8; ++i)
     {
-      if (lw) lw->WriteLine("pick: cancelled -> bounding box");
-      return false;
+      const double x = (i & 1) ? box[3] : box[0];
+      const double y = (i & 2) ? box[4] : box[1];
+      const double z = (i & 4) ? box[5] : box[2];
+      const NXOpen::Vector3d d(x - f.origin.X, y - f.origin.Y, z - f.origin.Z);
+      const double pu = Dot(d, f.u), pv = Dot(d, f.v);
+      if (first) { f.uMin = f.uMax = pu; f.vMin = f.vMax = pv; first = false; }
+      else
+      {
+        if (pu < f.uMin) f.uMin = pu;
+        if (pu > f.uMax) f.uMax = pu;
+        if (pv < f.vMin) f.vMin = pv;
+        if (pv > f.vMax) f.vMax = pv;
+      }
     }
+  }
 
+  bool BuildFrameFromFace(tag_t face, double flipSign, Frame& f,
+                          NXOpen::ListingWindow* lw)
+  {
     int    ftype = 0, normDir = 0;
     double fpt[3] = { 0, 0, 0 }, fdir[3] = { 0, 0, 0 }, fbox[6] = { 0, 0, 0, 0, 0, 0 };
     double radius = 0.0, radData = 0.0;
 
     if (UF_MODL_ask_face_data(face, &ftype, fpt, fdir, fbox,
                               &radius, &radData, &normDir) != 0)
-    {
-      if (lw) lw->WriteLine("pick: UF_MODL_ask_face_data failed -> bounding box");
-      return false;
-    }
+    { if (lw) lw->WriteLine("face: ask_face_data failed"); return false; }
 
-    if (ftype != 22)
-    {
-      if (lw) lw->WriteLine("pick: not a planar face -> bounding box");
-      return false;
-    }
+    NXOpen::Vector3d n = Unit(V(fdir[0], fdir[1], fdir[2]));
+    if (Length(n) < 1e-9) { if (lw) lw->WriteLine("face: degenerate normal"); return false; }
+    if (flipSign < 0) n = V(-n.X, -n.Y, -n.Z);
 
-    const double nz = fdir[2];
-    if (nz > 0.9)       { dirZ = 1.0;  planeZ = fbox[5]; }
-    else if (nz < -0.9) { dirZ = -1.0; planeZ = fbox[2]; }
-    else
-    {
-      if (lw) lw->WriteLine("pick: only horizontal faces supported (normal +/-Z) -> bounding box");
-      return false;
-    }
+    NXOpen::Vector3d ref = (std::fabs(n.Z) < 0.9) ? V(0, 0, 1) : V(1, 0, 0);
+    NXOpen::Vector3d u = Unit(Cross(n, ref));
+    if (Length(u) < 1e-9) { ref = V(0, 1, 0); u = Unit(Cross(n, ref)); }
+    if (Length(u) < 1e-9) { if (lw) lw->WriteLine("face: cannot build tangent frame"); return false; }
+
+    const NXOpen::Vector3d v = Unit(Cross(n, u));
+
+    const NXOpen::Point3d c((fbox[0] + fbox[3]) / 2.0,
+                            (fbox[1] + fbox[4]) / 2.0,
+                            (fbox[2] + fbox[5]) / 2.0);
+    const NXOpen::Vector3d toC(c.X - fpt[0], c.Y - fpt[1], c.Z - fpt[2]);
+    const double t = Dot(toC, n);
+
+    f.origin = NXOpen::Point3d(fpt[0] + n.X * t, fpt[1] + n.Y * t, fpt[2] + n.Z * t);
+    f.n = n; f.u = u; f.v = v; f.valid = true;
+    ProjectBoxToFrame(fbox, f);
 
     if (lw)
     {
-      const std::string msg = std::string("pick: plane z=") + num(planeZ) +
-                              "  dir=" + (dirZ > 0 ? "+Z" : "-Z");
-      lw->WriteLine(msg.c_str());
+      lw->WriteLine((std::string("face: type=") + num(ftype) +
+          "  n=(" + num(n.X) + "," + num(n.Y) + "," + num(n.Z) + ")" +
+          "  u=(" + num(u.X) + "," + num(u.Y) + "," + num(u.Z) + ")" +
+          "  v=(" + num(v.X) + "," + num(v.Y) + "," + num(v.Z) + ")").c_str());
+      lw->WriteLine((std::string("face: span u=") + num(f.uMax - f.uMin) +
+                     "  v=" + num(f.vMax - f.vMin)).c_str());
     }
     return true;
   }
-  bool MakeRect(NXOpen::Part* part, NXOpen::Body* target,
-                double cx, double cy, double baseZ, double dirZ,
-                double w, double l, double h, std::string& err)
+
+  void BuildFrameFromBoundingBox(const double bbox[6], Frame& f)
+  {
+    f.origin = NXOpen::Point3d((bbox[0] + bbox[3]) / 2.0,
+                               (bbox[1] + bbox[4]) / 2.0,
+                               bbox[2]);
+    f.n = V(0, 0, -1); f.u = V(1, 0, 0); f.v = V(0, 1, 0);
+    f.uMin = bbox[0] - f.origin.X; f.uMax = bbox[3] - f.origin.X;
+    f.vMin = bbox[1] - f.origin.Y; f.vMax = bbox[4] - f.origin.Y;
+    f.valid = true;
+  }
+
+  bool PickPlanarFaceByDialog(NXOpen::ListingWindow* lw, tag_t& outFace)
+  {
+    tag_t  face = NULL_TAG;
+    int    response = 0;
+    double cursor[3] = { 0, 0, 0 };
+    tag_t  view = NULL_TAG;
+
+    const int rc = UF_UI_select_with_single_dialog(
+        (char*)"Select any face (pads align to its normal)",
+        (char*)"Chuck Pad",
+        UF_UI_SEL_SCOPE_WORK_PART,
+        InitSelectFace, NULL,
+        &response, &face, cursor, &view);
+
+    if (rc != 0 || response != UF_UI_OBJECT_SELECTED || face == NULL_TAG)
+    { if (lw) lw->WriteLine("pick: cancelled -> bounding box"); return false; }
+    outFace = face;
+    return true;
+  }
+
+  // 拉伸完成后，按需对目标体求和（失败不回滚几何）
+  bool ApplyBoolean(NXOpen::Part* part, NXOpen::Body* target,
+                    NXOpen::Features::Feature* feat, std::string& err)
+  {
+    if (!feat) { err = "no feature"; return false; }
+    std::vector<NXOpen::Body*> bodies;
+    try { bodies = feat->GetBodies(); } catch (...) { bodies.clear(); }
+    if (bodies.empty()) { err = "feature produced no body"; return false; }
+
+    NXOpen::Features::BooleanBuilder* bb = NULL;
+    try
+    {
+      bb = part->Features()->CreateBooleanBuilder(NULL);
+      if (!bb) { err = "CreateBooleanBuilder returned null"; return false; }
+      bb->SetOperation(NXOpen::Features::Feature::BooleanTypeUnite);
+      bb->SetTarget(target);
+      bb->SetTool(bodies[0]);
+      NXOpen::Features::Feature* bf = bb->CommitFeature();
+      bb->Destroy();
+      if (!bf) { err = "boolean commit returned null (body kept standalone)"; return false; }
+      return true;
+    }
+    catch (const NXOpen::NXException& e)
+    {
+      if (bb) { try { bb->Destroy(); } catch (...) {} }
+      err = std::string("boolean failed: ") + e.what() + " (body kept standalone)";
+      return false;
+    }
+  }
+
+  // 矩形：先 Create，再按需布尔
+  bool MakeRect(NXOpen::Part* part, NXOpen::Body* target, const Frame& f,
+                double du, double w, double l, double h, bool doBoolean,
+                std::string& err)
   {
     NXOpen::Features::BlockFeatureBuilder* bb = NULL;
     try
@@ -229,15 +337,17 @@ namespace {
       bb = part->Features()->CreateBlockFeatureBuilder(NULL);
       if (!bb) { err = "CreateBlockFeatureBuilder returned null"; return false; }
 
-      const double zLow = (dirZ > 0) ? baseZ : baseZ - h;
-      NXOpen::Point3d origin(cx - w / 2.0, cy, zLow);
+      bb->SetOrientation(f.u, f.v);
+      const NXOpen::Point3d origin = Pt(f, du - w / 2.0, 0.0, -l / 2.0);
       bb->SetOriginAndLengths(origin, num(w).c_str(), num(l).c_str(), num(h).c_str());
-      bb->SetBooleanOperationAndTarget(
-          NXOpen::Features::Feature::BooleanTypeUnite, target);
+      bb->SetBooleanType(NXOpen::Features::Feature::BooleanTypeCreate);
 
-      NXOpen::Features::Feature* f = bb->CommitFeature();
+      NXOpen::Features::Feature* feat = bb->CommitFeature();
       bb->Destroy();
-      if (!f) { err = "CommitFeature returned null"; return false; }
+      bb = NULL;
+      if (!feat) { err = "CommitFeature returned null"; return false; }
+
+      if (doBoolean) return ApplyBoolean(part, target, feat, err);
       return true;
     }
     catch (const NXOpen::NXException& e)
@@ -248,20 +358,20 @@ namespace {
     }
   }
 
-  bool MakeDovetail(NXOpen::Part* part, NXOpen::Body* target,
-                    double cx, double cy, double baseZ, double dirZ,
-                    double wTop, double wBot, double l, double h, std::string& err)
+  // 燕尾：梯形截面在 n-u 平面，沿 v 拉伸；先 Create，再按需布尔
+  bool MakeDovetail(NXOpen::Part* part, NXOpen::Body* target, const Frame& f,
+                    double du, double wTop, double wBot, double l, double h,
+                    bool doBoolean, std::string& err)
   {
     NXOpen::Features::ExtrudeBuilder* eb = NULL;
     try
     {
       NXOpen::CurveCollection* curves = part->Curves();
-      const double zFar = baseZ + dirZ * h;
 
-      NXOpen::Point3d p1(cx - wTop / 2.0, cy, baseZ);
-      NXOpen::Point3d p2(cx + wTop / 2.0, cy, baseZ);
-      NXOpen::Point3d p3(cx + wBot / 2.0, cy, zFar);
-      NXOpen::Point3d p4(cx - wBot / 2.0, cy, zFar);
+      const NXOpen::Point3d p1 = Pt(f, du - wTop / 2.0, 0.0, 0.0);
+      const NXOpen::Point3d p2 = Pt(f, du + wTop / 2.0, 0.0, 0.0);
+      const NXOpen::Point3d p3 = Pt(f, du + wBot / 2.0, h,    0.0);
+      const NXOpen::Point3d p4 = Pt(f, du - wBot / 2.0, h,    0.0);
 
       NXOpen::Line* l1 = curves->CreateLine(p1, p2);
       NXOpen::Line* l2 = curves->CreateLine(p2, p3);
@@ -283,7 +393,7 @@ namespace {
       eb->SetSection(secs[0]);
 
       NXOpen::Direction* dir = part->Directions()->CreateDirection(
-          NXOpen::Point3d(0, 0, 0), NXOpen::Vector3d(0, 1, 0),
+          NXOpen::Point3d(0, 0, 0), f.v,
           NXOpen::SmartObject::UpdateOptionWithinModeling);
       eb->SetDirection(dir);
 
@@ -293,15 +403,16 @@ namespace {
       eb->Limits()->EndExtend()->SetTrimType(NXOpen::GeometricUtilities::Extend::ExtendTypeValue);
       eb->Limits()->EndExtend()->SetValue(half.c_str());
 
+      // 先只拉伸，不求和
       eb->BooleanOperation()->SetType(
-          NXOpen::GeometricUtilities::BooleanOperation::BooleanTypeUnite);
-      std::vector<NXOpen::Body*> targets;
-      targets.push_back(target);
-      eb->BooleanOperation()->SetTargetBodies(targets);
+          NXOpen::GeometricUtilities::BooleanOperation::BooleanTypeCreate);
 
-      NXOpen::Features::Feature* f = eb->CommitFeature();
+      NXOpen::Features::Feature* feat = eb->CommitFeature();
       eb->Destroy();
-      if (!f) { err = "CommitFeature returned null"; return false; }
+      eb = NULL;
+      if (!feat) { err = "CommitFeature returned null"; return false; }
+
+      if (doBoolean) return ApplyBoolean(part, target, feat, err);
       return true;
     }
     catch (const NXOpen::NXException& e)
@@ -331,19 +442,9 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   NXOpen::Body* target = FirstSolidBody(part);
   if (!target) { if (lw) lw->WriteLine("nx_chuck: no solid body"); if (retcod) *retcod = 1; return; }
 
-  if (lw) lw->WriteLine("=== nx_chuck v0.4 (face pick + parametric) ===");
+  if (lw) lw->WriteLine("=== nx_chuck v0.6 (extrude first, boolean optional) ===");
 
   const ChuckParams p = ReadParams(part, lw);
-
-  // 基准：要么用户选的面，要么包围盒底面
-  double baseZ = 0.0, dirZ = -1.0;
-  double xmin = 0.0, xmax = 0.0, ymin = 0.0, ymax = 0.0;
-  bool   fromFace = false;
-
-  if (p.pickFace != 0)
-  {
-    fromFace = PickPlanarFaceByDialog(lw, baseZ, dirZ);
-  }
 
   double bbox[6] = { 0, 0, 0, 0, 0, 0 };
   if (UF_MODL_ask_bounding_box(target->Tag(), bbox) != 0)
@@ -353,52 +454,51 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
     return;
   }
 
-  if (fromFace)
+  Frame frame;
+  bool  fromFace = false;
+
+  if (p.pickFace != 0)
   {
-    // 用零件包围盒的 XY 范围排布（选面只决定 Z 与方向）
-    xmin = bbox[0]; xmax = bbox[3];
-    ymin = bbox[1]; ymax = bbox[4];
-  }
-  else
-  {
-    xmin = bbox[0]; xmax = bbox[3];
-    ymin = bbox[1]; ymax = bbox[4];
-    baseZ = bbox[2];
-    dirZ = -1.0;
+    tag_t face = NULL_TAG;
+    if (PickPlanarFaceByDialog(lw, face))
+      fromFace = BuildFrameFromFace(face, (p.flip != 0) ? -1.0 : 1.0, frame, lw);
   }
 
-  const double spanX = xmax - xmin;
-  const double spanY = ymax - ymin;
-  const double cy = ymin + (spanY - p.length) / 2.0;
+  if (!fromFace)
+  {
+    BuildFrameFromBoundingBox(bbox, frame);
+    if (lw) lw->WriteLine("frame: bounding box, n=(0,0,-1) u=(1,0,0) v=(0,1,0)");
+  }
 
+  const double spanU = frame.uMax - frame.uMin;
   const int    n = p.count;
-  const double slot = spanX / n;
-  const double startX = xmin + p.margin * spanX + slot / 2.0;
+  const double slot = spanU / n;
+  const double startU = frame.uMin + p.margin * spanU + slot / 2.0;
 
   if (lw)
   {
-    const std::string info =
-        std::string("mode=") + (p.mode == ModeDovetail ? "dovetail" : "rect") +
+    lw->WriteLine((std::string("mode=") + (p.mode == ModeDovetail ? "dovetail" : "rect") +
         "  src=" + (fromFace ? "face" : "bbox") +
-        "  z=" + num(baseZ) + "  dir=" + (dirZ > 0 ? "+Z" : "-Z") +
-        "  count=" + num(n) + "  slot=" + num(slot);
-    lw->WriteLine(info.c_str());
+        "  boolean=" + (p.doBoolean ? "unite" : "off") +
+        "  slot=" + num(slot) + "  count=" + num(n)).c_str());
   }
 
   for (int i = 0; i < n; ++i)
   {
-    const double cx = startX + i * slot;
+    const double du = startU + i * slot;
     std::string err;
     bool ok = false;
 
     if (p.mode == ModeDovetail)
-      ok = MakeDovetail(part, target, cx, cy, baseZ, dirZ, p.wTop, p.wBot, p.length, p.height, err);
+      ok = MakeDovetail(part, target, frame, du, p.wTop, p.wBot, p.length, p.height,
+                        p.doBoolean != 0, err);
     else
-      ok = MakeRect(part, target, cx, cy, baseZ, dirZ, p.wTop, p.length, p.height, err);
+      ok = MakeRect(part, target, frame, du, p.wTop, p.length, p.height,
+                    p.doBoolean != 0, err);
 
     if (ok)
     {
-      if (lw) lw->WriteLine((std::string("  #") + num(i + 1) + " at cx=" + num(cx) + "  OK").c_str());
+      if (lw) lw->WriteLine((std::string("  #") + num(i + 1) + " at u=" + num(du) + "  OK").c_str());
     }
     else
     {
@@ -410,6 +510,8 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
   if (lw)
   {
     lw->WriteLine((std::string("done: ") + num(n - failures) + " created, " + num(failures) + " failed").c_str());
+    if (p.doBoolean == 0)
+      lw->WriteLine("note: bodies are standalone — select them and Unite manually, or set CHUCK_BOOLEAN=1");
   }
   if (retcod) *retcod = failures;
 }
