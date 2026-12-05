@@ -1,13 +1,11 @@
 //------------------------------------------------------------------------------
-// nx_chuck_pad — 夹持凸台批量生成器（v0.1，直边版）
+// nx_chuck_pad — 夹持凸台批量生成器（v0.2）
 //
-// 用途：在毛坯上沿 X 方向生成一排矩形凸台，用于五轴加工的夹持位（让刀具避开夹爪）。
-//       后续版本会加燕尾截面（梯形拉伸）和参数对话框。
-//
-// 当前版本：
-//   - 参数硬编码在 kParams 里，改完重编译即可
-//   - 凸台以 WCS 原点为基准，沿 +X 排布，+Z 方向生长
-//   - 布尔：与工作部件的第一个实体求和
+// v0.2 改动：按目标实体的包围盒自动排布，不再写死坐标。
+//   - X 方向均布 count 个凸台
+//   - Y 方向居中
+//   - 凸台从零件底面（zmin）向下生长，顶端嵌入 10% 保证有体积交集
+//   - 尺寸过大时自动缩小到能放得下
 //
 // 在 NX 中运行：Ctrl+U 选中本 DLL
 //------------------------------------------------------------------------------
@@ -17,6 +15,7 @@
 
 #include <uf.h>
 #include <uf_ugopenint.h>
+#include <uf_modl_utilities.h>
 
 #include <NXOpen/Session.hxx>
 #include <NXOpen/Part.hxx>
@@ -37,13 +36,10 @@ namespace {
   struct Params
   {
     int    count;    // 凸台数量
-    double width;    // X 向宽度
-    double length;   // Y 向长度
+    double width;    // X 向宽度（上限，放不下会自动缩）
+    double length;   // Y 向长度（上限）
     double height;   // Z 向高度
-    double pitch;    // 相邻凸台中心距（X）
-    double offX;     // 第一个凸台的 X 起点
-    double offY;     // Y 起点
-    double offZ;     // Z 起点（贴住毛坯底面时通常是 0）
+    double marginX;  // 两端留边比例（0~0.4）
   };
 
   const Params kParams = {
@@ -51,17 +47,14 @@ namespace {
     20.0,   // width
     40.0,   // length
     10.0,   // height
-    60.0,   // pitch
-    0.0,    // offX
-    0.0,    // offY
-    0.0     // offZ
+    0.0     // marginX
   };
   // ---------------------------------------------------------------------------
 
   std::string num(double v)
   {
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.6g", v);
+    std::snprintf(buf, sizeof(buf), "%.4g", v);
     return std::string(buf);
   }
 
@@ -115,23 +108,59 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
     return;
   }
 
-  const std::string wStr = num(kParams.width);
-  const std::string lStr = num(kParams.length);
-  const std::string hStr = num(kParams.height);
+  // ---- 包围盒 --------------------------------------------------------------
+  double bbox[6] = { 0, 0, 0, 0, 0, 0 };
+  const int rc = UF_MODL_ask_bounding_box(target->Tag(), bbox);
+  if (rc != 0)
+  {
+    if (lw) lw->WriteLine("chuck_pad: bounding box failed");
+    if (retcod) *retcod = 1;
+    return;
+  }
+
+  const double xmin = bbox[0], ymin = bbox[1], zmin = bbox[2];
+  const double xmax = bbox[3], ymax = bbox[4], zmax = bbox[5];
+  const double spanX = xmax - xmin;
+  const double spanY = ymax - ymin;
+
+  // ---- 自适应尺寸 ----------------------------------------------------------
+  const int    n = (kParams.count > 0) ? kParams.count : 1;
+  const double slot = spanX / n;                     // 每个凸台的可用槽宽
+
+  double padW = kParams.width;
+  if (padW > slot * 0.8) padW = slot * 0.8;
+
+  double padL = kParams.length;
+  if (padL > spanY * 0.6) padL = spanY * 0.6;
+
+  const double padH = kParams.height;
+  const double overlap = padH * 0.1;                 // 顶端嵌入零件，保证有体积交集
+
+  const double startX = xmin + kParams.marginX * spanX + slot / 2.0;
+  const double centerY = ymin + (spanY - padL) / 2.0;
+  const double originZ = zmin - padH + overlap;
 
   if (lw)
   {
-    lw->WriteLine("=== chuck_pad v0.1 ===");
-    const std::string head = "count=" + num(kParams.count) +
-                             " w=" + wStr + " l=" + lStr + " h=" + hStr +
-                             " pitch=" + num(kParams.pitch);
-    lw->WriteLine(head.c_str());
+    lw->WriteLine("=== chuck_pad v0.2 ===");
+    const std::string info =
+        "bbox x[" + num(xmin) + "," + num(xmax) + "] y[" + num(ymin) + "," + num(ymax) +
+        "] z[" + num(zmin) + "," + num(zmax) + "]";
+    lw->WriteLine(info.c_str());
+    const std::string sz =
+        "count=" + num(n) + "  pad=" + num(padW) + "x" + num(padL) + "x" + num(padH) +
+        "  slot=" + num(slot);
+    lw->WriteLine(sz.c_str());
   }
 
-  for (int i = 0; i < kParams.count; ++i)
+  const std::string wStr = num(padW);
+  const std::string lStr = num(padL);
+  const std::string hStr = num(padH);
+
+  for (int i = 0; i < n; ++i)
   {
-    const double x = kParams.offX + i * kParams.pitch;
-    NXOpen::Point3d origin(x, kParams.offY, kParams.offZ);
+    const double cx = startX + i * slot;             // 凸台中心 X
+    NXOpen::Point3d origin(cx - padW / 2.0, centerY, originZ);
 
     NXOpen::Features::BlockFeatureBuilder* builder = NULL;
     try
@@ -150,7 +179,7 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
       if (!feat) { ++failures; }
       else if (lw)
       {
-        const std::string msg = "  pad " + num(i + 1) + " at x=" + num(x) + "  OK";
+        const std::string msg = "  pad " + num(i + 1) + " at cx=" + num(cx) + "  OK";
         lw->WriteLine(msg.c_str());
       }
     }
@@ -168,8 +197,7 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
 
   if (lw)
   {
-    const std::string done = "done: " + num(kParams.count - failures) +
-                             " created, " + num(failures) + " failed";
+    const std::string done = "done: " + num(n - failures) + " created, " + num(failures) + " failed";
     lw->WriteLine(done.c_str());
   }
   if (retcod) *retcod = failures;
