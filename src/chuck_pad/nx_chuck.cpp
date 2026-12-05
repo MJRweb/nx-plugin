@@ -32,6 +32,7 @@
 //------------------------------------------------------------------------------
 
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <cmath>
 #include <string>
@@ -128,6 +129,41 @@ namespace {
     return std::string(buf);
   }
 
+  std::string PadName(const char* kind, int idx)
+  {
+    return std::string("CHUCK_") + kind + "_" + num((double)idx);
+  }
+
+  // 删除所有名字以 CHUCK_ 开头的特征（插件生成物）
+  int CleanupChuckFeatures(NXOpen::Part* part, NXOpen::ListingWindow* lw)
+  {
+    NXOpen::Features::FeatureCollection* feats = part->Features();
+    if (!feats) return 0;
+
+    std::vector<NXOpen::Features::Feature*> hits;
+    for (NXOpen::Features::FeatureCollection::iterator it = feats->begin();
+         it != feats->end(); ++it)
+    {
+      NXOpen::Features::Feature* ft = *it;
+      if (!ft) continue;
+      try
+      {
+        const char* t = ft->Name().GetText();
+        if (t && std::strncmp(t, "CHUCK_", 6) == 0) hits.push_back(ft);
+      }
+      catch (...) {}
+    }
+
+    int removed = 0;
+    for (size_t i = 0; i < hits.size(); ++i)
+    {
+      if (UF_OBJ_delete_object(hits[i]->Tag()) == 0) ++removed;
+    }
+    if (lw)
+      lw->WriteLine((std::string("cleanup: removed ") + num(removed) +
+                     " of " + num((double)hits.size()) + " CHUCK_* features").c_str());
+    return removed;
+  }
   bool SetFormula(NXOpen::Part* part, const char* name, const char* formula)
   {
     try
@@ -380,7 +416,7 @@ namespace {
 
   // 矩形：先 Create，再按需布尔
   bool MakeRect(NXOpen::Part* part, NXOpen::Body* target, const Frame& f,
-                double du, double w, double l, double h, bool doBoolean,
+                double du, double w, double l, double h, bool doBoolean, int index,
                 std::string& err)
   {
     NXOpen::Features::BlockFeatureBuilder* bb = NULL;
@@ -398,6 +434,7 @@ namespace {
       bb->Destroy();
       bb = NULL;
       if (!feat) { err = "CommitFeature returned null"; return false; }
+      try { feat->SetName(PadName("RECT", index).c_str()); } catch (...) {}
 
       if (doBoolean) return ApplyBoolean(part, target, feat, err);
       return true;
@@ -413,7 +450,7 @@ namespace {
   // 燕尾：梯形截面在 n-u 平面，沿 v 拉伸；先 Create，再按需布尔
   bool MakeDovetail(NXOpen::Part* part, NXOpen::Body* target, const Frame& f,
                     double du, double wTop, double wBot, double l, double h,
-                    bool doBoolean, std::string& err)
+                    bool doBoolean, int index, std::string& err)
   {
     NXOpen::Features::ExtrudeBuilder* eb = NULL;
     try
@@ -463,6 +500,7 @@ namespace {
       eb->Destroy();
       eb = NULL;
       if (!feat) { err = "CommitFeature returned null"; return false; }
+      try { feat->SetName(PadName("DT", index).c_str()); } catch (...) {}
 
       if (doBoolean) return ApplyBoolean(part, target, feat, err);
       return true;
@@ -534,7 +572,7 @@ namespace {
       {
         std::string err;
         if (MakeDovetail(part, target, f, startU + i * slot,
-                         p.wTop, p.wBot, p.length, p.height, false, err))
+                         p.wTop, p.wBot, p.length, p.height, false, i + 1, err))
           ++ok;
         else if (lw)
           lw->WriteLine((std::string("  case fail: ") + err).c_str());
@@ -592,6 +630,19 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
       if (lw) lw->WriteLine("selftest mode: will restore the model when finished");
       RunSelfTest(session, part, target, lw);
       if (retcod) *retcod = 0;
+      return;
+    }
+  }
+
+  {
+    int clCreated = 0;
+    const int cleanup = (int)(GetOrCreate(part, "CHUCK_CLEANUP", "0", clCreated) + 0.5);
+    if (cleanup != 0)
+    {
+      const int n = CleanupChuckFeatures(part, lw);
+      try { SetFormula(part, "CHUCK_CLEANUP", "0"); } catch (...) {}
+      if (lw) lw->WriteLine("cleanup mode: done, CHUCK_CLEANUP reset to 0");
+      if (retcod) *retcod = (n >= 0) ? 0 : 1;
       return;
     }
   }
@@ -656,10 +707,10 @@ extern "C" void ufusr(char* param, int* retcod, int param_len)
 
     if (p.mode == ModeDovetail)
       ok = MakeDovetail(part, target, frame, du, p.wTop, p.wBot, p.length, p.height,
-                        p.doBoolean != 0, err);
+                        p.doBoolean != 0, i + 1, err);
     else
       ok = MakeRect(part, target, frame, du, p.wTop, p.length, p.height,
-                    p.doBoolean != 0, err);
+                    p.doBoolean != 0, i + 1, err);
 
     if (ok)
     {
