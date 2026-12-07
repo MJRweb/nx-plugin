@@ -29,6 +29,7 @@
 #include <uf.h>
 #include <uf_ugopenint.h>
 #define WIN32_LEAN_AND_MEAN
+#include <cstdarg>
 #include <windows.h>
 #undef CreateDialog
 #undef CreateDialogA
@@ -57,6 +58,7 @@
 #include <NXOpen/DirectionCollection.hxx>
 #include <NXOpen/SmartObject.hxx>
 #include <NXOpen/NXObjectManager.hxx>
+#include <NXOpen/BlockStyler_ObjectColorPicker.hxx>
 #include <NXOpen/Features_Feature.hxx>
 #include <NXOpen/Features_FeatureCollection.hxx>
 #include <NXOpen/Features_BlockFeatureBuilder.hxx>
@@ -146,7 +148,7 @@ static UIBlock* gPadOpacityBlk = NULL;  // 「透明度」控件
     Part* p = s ? s->Parts()->Work() : NULL;
     if (!p) return;
     ListingWindow* lwK = s->ListingWindow();
-    if (lwK && !lwK->IsOpen()) lwK->Open();
+    // [已禁用] 不再自动弹出信息窗口
     tag_t obj = NULL_TAG;
     int killed = 0;
     int scanned = 0;
@@ -294,6 +296,51 @@ static bool LoadSettings(PadSettings& s)
     return true;
   } catch (...) { return false; }
 }
+
+//==============================================================================
+// 操作日志：同时写到 信息窗口 和 application\ChuckPad.log
+// 用户遇到问题时把这个文件发给开发者即可定位
+//==============================================================================
+static void LogOp(const char* fmt, ...)
+{
+  char msg[2048] = {0};
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(msg, sizeof(msg) - 1, fmt, ap);
+  va_end(ap);
+
+  // 信息窗口（用户手动打开时可见）
+  try {
+    Session* s = Session::GetSession();
+    ListingWindow* lw = s ? s->ListingWindow() : NULL;
+    if (lw) lw->WriteLine(msg);
+  } catch (...) {}
+
+  // 文件
+  try {
+    std::string cfg = SettingsPath();
+    std::string logPath = cfg.substr(0, cfg.size() >= 4 ? cfg.size() - 4 : cfg.size()) + ".log";
+
+    // 超过 2MB 就滚动（重命名为 .log.old）
+    long fsz = 0;
+    FILE* ft = fopen(logPath.c_str(), "rb");
+    if (ft) { fseek(ft, 0, SEEK_END); fsz = ftell(ft); fclose(ft); }
+    if (fsz > 2 * 1024 * 1024) {
+      std::string oldPath = logPath + ".old";
+      remove(oldPath.c_str());
+      rename(logPath.c_str(), oldPath.c_str());
+    }
+
+    FILE* fp = fopen(logPath.c_str(), "a");
+    if (fp) {
+      SYSTEMTIME st;
+      GetLocalTime(&st);
+      fprintf(fp, "[%04d-%02d-%02d %02d:%02d:%02d.%03d] %s\n",
+              st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
+      fclose(fp);
+    }
+  } catch (...) {}
+}
 // 把「实体颜色」和「透明度」应用到指定实体的 tag 上（特征 -> 实体）
 static void ApplyPadAppearanceToTag(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::BlockStyler::UIBlock* opacityBlk, tag_t featTag)
 {
@@ -361,7 +408,7 @@ static void ApplyPadAppearance(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::B
   bool BuildFrameFromFace(TaggedObject* obj, double flipSign, Frame& f, ListingWindow* lw)
   {
     Face* face = dynamic_cast<Face*>(obj);
-    if (!face) { if (lw) lw->WriteLine("frame: selection is not a face"); return false; }
+    if (!face) { LogOp("ERROR frame: selection is not a face"); return false; }
 
     int    ftype = 0, normDir = 0;
     double fpt[3] = {0,0,0}, fdir[3] = {0,0,0}, fbox[6] = {0,0,0,0,0,0};
@@ -369,16 +416,16 @@ static void ApplyPadAppearance(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::B
 
     if (UF_MODL_ask_face_data(face->Tag(), &ftype, fpt, fdir, fbox,
                               &radius, &radData, &normDir) != 0)
-    { if (lw) lw->WriteLine("frame: ask_face_data failed"); return false; }
+    { LogOp("ERROR frame: ask_face_data failed"); return false; }
 
     Vector3d n = Norm(V(fdir[0], fdir[1], fdir[2]));
-    if (Len(n) < 1e-9) { if (lw) lw->WriteLine("frame: degenerate normal"); return false; }
+    if (Len(n) < 1e-9) { LogOp("ERROR frame: degenerate normal"); return false; }
     if (flipSign < 0) n = V(-n.X, -n.Y, -n.Z);
 
     Vector3d ref = (std::fabs(n.Z) < 0.9) ? V(0,0,1) : V(1,0,0);
     Vector3d u = Norm(Cross(n, ref));
     if (Len(u) < 1e-9) { ref = V(0,1,0); u = Norm(Cross(n, ref)); }
-    if (Len(u) < 1e-9) { if (lw) lw->WriteLine("frame: no tangent"); return false; }
+    if (Len(u) < 1e-9) { LogOp("ERROR frame: no tangent"); return false; }
     const Vector3d v = Norm(Cross(n, u));
 
     const Point3d c((fbox[0]+fbox[3])/2.0, (fbox[1]+fbox[4])/2.0, (fbox[2]+fbox[5])/2.0);
@@ -769,22 +816,25 @@ void ChuckPadDialog::initialize_cb()
         // 透明度
         if (padOpacity) { try { PropertyList* q = padOpacity->GetProperties(); q->SetInteger("Value", st.padOpacity); delete q; } catch (...) {} }
         // 颜色
+        {   // 颜色块
         if (padColor && st.padColor > 0) {
           try {
-            PropertyList* q = padColor->GetProperties();
-            if (q) {
+            NXOpen::BlockStyler::ObjectColorPicker* cp =
+                dynamic_cast<NXOpen::BlockStyler::ObjectColorPicker*>(padColor);
+            if (cp) {
               std::vector<int> cvv;
               cvv.push_back(st.padColor);
-              q->SetIntegerVector("Value", cvv);
-              delete q;
+              cp->SetValue(cvv);
+              LogOp("  SETTINGS: color restored to %d via ObjectColorPicker", st.padColor);
+            } else {
+              PropertyList* q = padColor->GetProperties();
+              if (q) { std::vector<int> cvv2; cvv2.push_back(st.padColor); q->SetIntegerVector("Value", cvv2); delete q; }
+              LogOp("  SETTINGS: color restored to %d via PropertyList", st.padColor);
             }
-          } catch (...) {}
+          } catch (...) { LogOp("  SETTINGS: color restore FAILED"); }
         }
 
-        {
-          Session* s2 = Session::GetSession();
-          ListingWindow* lw2 = s2 ? s2->ListingWindow() : NULL;
-          if (lw2) lw2->WriteLine("SETTINGS: loaded from ChuckPad.cfg");
+        LogOp("SETTINGS: loaded from ChuckPad.cfg");
         }
       }
     }
@@ -800,7 +850,7 @@ void ChuckPadDialog::dialogShown_cb()
   {
     Session* sV = Session::GetSession();
     ListingWindow* lwV = sV ? sV->ListingWindow() : NULL;
-    if (lwV) { if (!lwV->IsOpen()) lwV->Open(); lwV->WriteLine("########## BUILD v2026-12-06-CLEANUP ##########"); }
+    LogOp("=== DIALOG OPEN === (BUILD 2026-12-08)");
     // [已回退] Win32 改标题会导致 NX 卡死，见 HANDOFF 记录
 
     // dialogShown 时再压一次手柄（initialize 时控件可能还没建好）
@@ -837,30 +887,46 @@ int ChuckPadDialog::update_cb(UIBlock* block)
     const char* src = srcName.GetText();
 
     // 诊断：把每次 update 的来源和点坐标打到信息窗口
+    // 操作日志：记录触发源 + 全部参数，用户发 .log 文件即可定位
     {
-      Session* s = Session::GetSession();
-      ListingWindow* lw2 = s ? s->ListingWindow() : NULL;
-      if (lw2) {
-        if (!lw2->IsOpen()) lw2->Open();
-        std::string msg = std::string("update src=") + (src ? src : "(null)");
-        if (pOrigin) {
-          SpecifyPoint* sp0 = dynamic_cast<SpecifyPoint*>(pOrigin);
-          if (sp0) {
-            Point3d p0 = sp0->Point();
-            msg += "  pt=(" + num(p0.X) + "," + num(p0.Y) + "," + num(p0.Z) + ")";
-          }
-        }
-        if (orient) {
-          SpecifyOrientation* so0 = dynamic_cast<SpecifyOrientation*>(orient);
-          if (so0) {
-            Point3d o0 = so0->Origin();
-            bool spec0 = false;
-            try { spec0 = so0->IsOriginSpecified(); } catch (...) {}
-            msg += "  spec=" + std::string(spec0 ? "1" : "0") + " org=(" + num(o0.X) + "," + num(o0.Y) + "," + num(o0.Z) + ")";
-          }
-        }
-        lw2->WriteLine(msg.c_str());
+      std::string p = std::string("UPDATE src=") + (src ? src : "(null)");
+      if (pOrigin) {
+        SpecifyPoint* sp0 = dynamic_cast<SpecifyPoint*>(pOrigin);
+        if (sp0) { Point3d p0 = sp0->Point(); p += " pt=(" + num(p0.X) + "," + num(p0.Y) + "," + num(p0.Z) + ")"; }
       }
+      if (orient) {
+        SpecifyOrientation* so0 = dynamic_cast<SpecifyOrientation*>(orient);
+        if (so0) {
+          Point3d o0 = so0->Origin();
+          bool spec0 = false; try { spec0 = so0->IsOriginSpecified(); } catch (...) {}
+          p += std::string(" handleSpec=") + (spec0 ? "1" : "0") + " org=(" + num(o0.X) + "," + num(o0.Y) + "," + num(o0.Z) + ")";
+        }
+      }
+      LogOp("%s", p.c_str());
+
+      // 参数快照
+      std::string v = "  PARAMS";
+      struct { const char* n; UIBlock* b; bool isD; } cv[] = {
+        {"top",dTop,true},{"bot",dBot,true},{"H",dHeight,true},{"L",dLength,true},
+        {"cnt",dCount,true},{"ang",dAngle,true},{"off",dOffset,true},
+        {"mgU",dMargin,true},{"mgV",dMarginV,true},{"dovAng",dDovAngle,true},
+        {NULL,NULL,true} };
+      for (int k = 0; cv[k].n; ++k) {
+        if (!cv[k].b) continue;
+        try { PropertyList* q = cv[k].b->GetProperties(); v += std::string(" ") + cv[k].n + "=" + num(q->GetDouble("Value")); delete q; } catch (...) {}
+      }
+      struct { const char* n; UIBlock* b; } ct[] = {
+        {"yDov",tDovetail},{"autoFit",tAutofit},{"handleOnly",tHandleOnly},
+        {"rmParams",tRemoveParams},{"prev",tPreview},{"showH",tShowHandle},
+        {"botManual",tBotManual},{NULL,NULL} };
+      for (int k = 0; ct[k].n; ++k) {
+        if (!ct[k].b) continue;
+        try { PropertyList* q = ct[k].b->GetProperties(); v += std::string(" ") + ct[k].n + "=" + (q->GetLogical("Value") ? "1" : "0"); delete q; } catch (...) {}
+      }
+      if (eBoolean) { try { PropertyList* q = eBoolean->GetProperties(); NXString es = q->GetEnumAsString("Value"); v += std::string(" bool=") + (es.GetText() ? es.GetText() : "?"); delete q; } catch (...) {} }
+      if (padOpacity) { try { PropertyList* q = padOpacity->GetProperties(); v += " opacity=" + std::to_string(q->GetInteger("Value")); delete q; } catch (...) {} }
+      if (padColor) { try { PropertyList* q = padColor->GetProperties(); std::vector<int> cc = q->GetIntegerVector("Value"); if (!cc.empty()) v += " color=" + std::to_string(cc[0]); delete q; } catch (...) {} }
+      LogOp("%s", v.c_str());
     }
 
     // 顶宽/高度变化 -> 未勾「手动底宽」时按国标 55° 自动重算底宽
@@ -871,9 +937,12 @@ int ChuckPadDialog::update_cb(UIBlock* block)
       {
         PropertyList* p1 = dTop->GetProperties();    double wv = p1->GetDouble("Value"); delete p1;
         PropertyList* p2 = dHeight->GetProperties(); double hv = p2->GetDouble("Value"); delete p2;
-        double dovA = ReadDovAngle(dDovAngle);
+        // 勾了「自动适配面尺寸」就固定用国标 55°，否则用用户设定值
+        bool autoOnB = false;
+        if (tAutofit) { PropertyList* ab = tAutofit->GetProperties(); autoOnB = ab->GetLogical("Value"); delete ab; }
+        double dovA = autoOnB ? 55.0 : ReadDovAngle(dDovAngle);
         double bv = wv - 2.0 * hv / std::tan(dovA * PI_D / 180.0);
-        if (bv < 0.1) bv = 0.1;
+        if (bv < 0.5) bv = 0.5;
         PropertyList* p3 = dBot->GetProperties(); p3->SetDouble("Value", bv); delete p3;
       }
     }
@@ -1142,6 +1211,7 @@ void ChuckPadDialog::CollectSettings(PadSettings& st)
 }
 int ChuckPadDialog::cancel_cb()
 {
+  LogOp("=== DIALOG CANCEL ===");
   { PadSettings st; CollectSettings(st); SaveSettings(st); }   // 取消也记住参数
   try
   {
@@ -1163,14 +1233,15 @@ int ChuckPadDialog::apply_cb()
     {
       Session* sE = Session::GetSession();
       ListingWindow* lwE = sE ? sE->ListingWindow() : NULL;
-      if (lwE) lwE->WriteLine("=== apply_cb ENTER ===");
-    // 「应用」= 累积：只删掉本次还没转正的预览批，然后生成新的并保留
+      LogOp("=== APPLY ENTER ===");
+      { PadSettings stA; CollectSettings(stA); SaveSettings(stA); }   // 应用时也记住参数
+    // 「应用」= 累积：只删掉本次还没转正的预览批，然后生成并保留
     gIsPreview = mIsPreview;   // 应用时 false -> 生成 PAD_ 前缀
     if (mHasPreview) { ClearPreviewTags(); mHasPreview = false; }
 
     Session* s = Session::GetSession();
     ListingWindow* lw = s->ListingWindow();
-    if (lw && !lw->IsOpen()) lw->Open();
+    // [已禁用] 不再自动弹出信息窗口
 
     Part* part = s->Parts()->Work();
     if (!part) { if (lw) lw->WriteLine("chuck_ui: no work part"); return 1; }
@@ -1251,7 +1322,7 @@ int ChuckPadDialog::apply_cb()
     {
       double bbox[6] = {0,0,0,0,0,0};
       if (UF_MODL_ask_bounding_box(target->Tag(), bbox) != 0)
-      { if (lw) lw->WriteLine("chuck_ui: bbox failed"); return 1; }
+      { LogOp("ERROR chuck_ui: bbox failed"); return 1; }
       BuildFrameFromBBox(bbox, frame);
       if (lw && !mQuiet) lw->WriteLine("frame: from bounding box (no face selected)");
     }
@@ -1318,7 +1389,7 @@ int ChuckPadDialog::apply_cb()
                              frame.origin.Y + frame.n.Y * offN,
                              frame.origin.Z + frame.n.Z * offN);
       if (lw && !mQuiet)
-        lw->WriteLine((std::string("offset: moved along normal by ") + num(offN)).c_str());
+        LogOp("  offset: moved along normal by %s", num(offN).c_str());
     }
 
     const double spanU = frame.uMax - frame.uMin;
@@ -1356,7 +1427,7 @@ int ChuckPadDialog::apply_cb()
 
     if (lw)
     {
-      lw->WriteLine("=== nx_chuck_ui v1.0 ===");
+      LogOp("=== GENERATE START ===");
       lw->WriteLine((std::string("mode=") + (dovetail ? "dovetail" : "rect") +
           "  src=" + (fromFace ? "face" : "bbox") +
           "  count=" + num(cnt) + "  slot=" + num(slot) +
@@ -1384,10 +1455,10 @@ int ChuckPadDialog::apply_cb()
       else
       {
         ++fails;
-        if (lw) lw->WriteLine((std::string("  #") + num(i + 1) + " FAILED: " + e).c_str());
+        LogOp("  #%d FAILED: %s", (int)(i + 1), e.c_str());
       }
     }
-    if (lw && !mQuiet) lw->WriteLine((std::string("done: ") + num(cnt - fails) + " created, " + num(fails) + " failed").c_str());
+    LogOp("GENERATE RESULT: %d created, %d failed (mode=%s count=%d)", (int)(cnt - fails), (int)fails, dovetail ? "dovetail" : "rect", (int)cnt);
     if (fails == 0 && cnt > 0)
     {
       mLastPadPos = baseOrigin;     // 记住不含 offset 的基准位置（避免累积偏移）
@@ -1432,6 +1503,7 @@ int ChuckPadDialog::apply_cb()
 
 int ChuckPadDialog::ok_cb()
 {
+  LogOp("=== DIALOG OK ===");
   { PadSettings st; CollectSettings(st); SaveSettings(st); }   // 记住本次参数
   // 预览结果直接保留：清掉标记，让 cancel 不再撤销
   mHasPreview = false;
