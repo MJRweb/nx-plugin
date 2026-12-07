@@ -29,10 +29,14 @@ YSUGALL_DUMP.log
 Thumbs.db
 desktop.ini
 
-# 鍒嗗彂鍖呴噷鐨勪簩杩涘埗瑕佷繚鐣?
+# 閸掑棗褰傞崠鍛村櫡閻ㄥ嫪绨╂潻娑樺煑鐟曚椒绻氶悾?
 !dist/**
 !dist/**/*.dll
 !dist/**/*.zip
 
-# 内部交接文档
+# 鍐呴儴浜ゆ帴鏂囨。
 HANDOFF.md
+
+# 旧版本包和运行时配置
+ChuckPad_v1*
+*.cfg

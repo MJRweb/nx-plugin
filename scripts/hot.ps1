@@ -1,11 +1,11 @@
-# 热加载构建：自动递增版本号编译 x_chuck_uiNN.dll，不碰正在运行的 NX
-# 用法:  powershell -File scripts\hot.ps1
+# 鐑姞杞芥瀯寤猴細鑷姩閫掑鐗堟湰鍙风紪璇?x_chuck_uiNN.dll锛屼笉纰版鍦ㄨ繍琛岀殑 NX
+# 鐢ㄦ硶:  powershell -File scripts\hot.ps1
 $ErrorActionPreference = "Continue"
 $root = "D:\jsj\wendang\deepseek-harness\default-workspace\nx-plugin"
 $env:NX_HOME = "D:\rj\ug2312"
-$env:VS_HOME = "D:\rj\visualstudio"
+$env:VS_HOME = "D:\rj\vssdo"
 
-# 找现有最大编号
+# 鎵剧幇鏈夋渶澶х紪鍙?
 $max = 0
 Get-ChildItem (Join-Path $root "build") -Filter "nx_chuck_ui*.dll" -EA SilentlyContinue | ForEach-Object {
     if ($_.BaseName -match 'nx_chuck_ui(\d+)$') {
@@ -34,18 +34,18 @@ $log = cmd /c "`"$tmp`" 2>&1"
 Remove-Item $tmp -Force -EA SilentlyContinue
 
 if ($log -match 'error ') {
-    "编译失败："
+    "缂栬瘧澶辫触锛?
     $log | Select-String 'error ' | Select-Object -First 10 | ForEach-Object { "  " + $_.Line }
     exit 1
 }
 
-# dlx 也一起部署（NX 每次打开对话框会重读，不需要重启）
+# dlx 涔熶竴璧烽儴缃诧紙NX 姣忔鎵撳紑瀵硅瘽妗嗕細閲嶈锛屼笉闇€瑕侀噸鍚級
 $dlx = Join-Path $root "dlg\ChuckPad.dlx"
 Copy-Item $dlx "D:\rj\ug2312\NXBIN\ChuckPad.dlx" -Force -EA SilentlyContinue
 Copy-Item $dlx (Join-Path $root "application\ChuckPad.dlx") -Force -EA SilentlyContinue
 Copy-Item $dlx (Join-Path $root "build\ChuckPad.dlx") -Force -EA SilentlyContinue
 
-"编译成功: $outName"
-"在 NX 里 Ctrl+U 加载:"
+"缂栬瘧鎴愬姛: $outName"
+"鍦?NX 閲?Ctrl+U 鍔犺浇:"
 "  $outPath"
-"dlx 已同步部署（开对话框即生效）"
+"dlx 宸插悓姝ラ儴缃诧紙寮€瀵硅瘽妗嗗嵆鐢熸晥锛?

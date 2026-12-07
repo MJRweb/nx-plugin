@@ -1,29 +1,24 @@
 @echo off
 chcp 65001 >nul
+setlocal
 echo ========================================
-echo  ChuckPad 安装
+echo  ChuckPad 夹持位 - 安装
 echo ========================================
 echo.
-set /p TARGET=请输入安装路径（例如 D:\NXPlugins\ChuckPad）: 
-if "%TARGET%"=="" (
-  echo 路径为空，退出
-  pause
-  exit /b 1
-)
-if not exist "%TARGET%" mkdir "%TARGET%"
-xcopy /E /I /Y "%~dp0application" "%TARGET%\application\" >nul
-copy /Y "%~dp0ChuckPad.dll" "%TARGET%\" >nul
-copy /Y "%~dp0README.md" "%TARGET%\" >nul
+set /p DEST=请输入安装路径（例如 D:\NXUSER）:
+if "%DEST%"=="" goto :eof
 echo.
-setx UGII_USER_DIR "%TARGET%"
+echo 复制文件到 %DEST% ...
+if not exist "%DEST%\startup" mkdir "%DEST%\startup"
+if not exist "%DEST%\application" mkdir "%DEST%\application"
+xcopy /E /Y /I "%~dp0startup" "%DEST%\startup\" >nul
+xcopy /E /Y /I "%~dp0application" "%DEST%\application\" >nul
+copy /Y "%~dp0README.md" "%DEST%\README.md" >nul
+echo 完成。
 echo.
-echo ========================================
-echo  安装完成
-echo  安装目录: %TARGET%
-echo  环境变量 UGII_USER_DIR 已设置
+echo 下一步（必须手动做一次）：
+echo   1. 编辑 %UGII_BASE_DIR%\UGII\menus\custom_dirs.dat
+echo   2. 去掉只读属性，末尾加一行： %DEST%
+echo   3. 重启 NX，菜单栏会出现 NXUSER 标签页
 echo.
-echo  下一步：
-echo   1. 重启 NX
-echo   2. NX 里 Ctrl+U 加载 %TARGET%\ChuckPad.dll
-echo ========================================
 pause

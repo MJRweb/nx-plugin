@@ -28,6 +28,12 @@
 
 #include <uf.h>
 #include <uf_ugopenint.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#undef CreateDialog
+#undef CreateDialogA
+#undef CreateDialogW
+#include <uf_mb.h>
 #include <uf_obj.h>
 #include <uf_modl.h>
 #include <uf_modl_utilities.h>
@@ -114,6 +120,8 @@ namespace {
   // 预览创建的特征标签；下次刷新前先删掉，保证数量/形状变化时不留残骸
   std::vector<tag_t> gPreviewTags;
   bool gIsPreview = false;   // 预览生成的特征名带 _PREV_ 前缀
+static UIBlock* gPadColorBlk = NULL;    // 「实体颜色」控件（全局，供自由函数访问）
+static UIBlock* gPadOpacityBlk = NULL;  // 「透明度」控件
 
   void ClearPreviewTags()
   {
@@ -178,6 +186,177 @@ namespace {
       }
     }
   }
+
+// 读取「燕尾角度」，失败返回 55（GB 国标）
+static double ReadDovAngle(NXOpen::BlockStyler::UIBlock* blk)
+{
+  if (!blk) return 55.0;
+  double a = 55.0;
+  try {
+    PropertyList* p = blk->GetProperties();
+    if (p) { a = p->GetDouble("Value"); delete p; }
+  } catch (...) {}
+  if (a < 1.0)  a = 1.0;
+  if (a > 89.9) a = 89.9;
+  return a;
+}
+
+// 把「实体颜色」和「透明度」应用到刚生成的实体上
+
+//==============================================================================
+// 参数记忆：保存 / 加载到 %UGII_USER_DIR%\application\ChuckPad.cfg
+//==============================================================================
+static std::string SettingsPath()
+{
+  char buf[MAX_PATH] = {0};
+  DWORD n = GetEnvironmentVariableA("UGII_USER_DIR", buf, MAX_PATH);
+  std::string base = (n > 0 && n < MAX_PATH) ? std::string(buf) : std::string(".");
+  return base + "\\application\\ChuckPad.cfg";
+}
+
+// 参数快照结构
+struct PadSettings
+{
+  double dTop, dBot, dHeight, dLength, dCount, dAngle, dOffset, dMargin, dMarginV, dDovAngle;
+  bool   tBotManual, tDovetail, tAutofit, tHandleOnly, tRemoveParams, tPreview, tShowHandle;
+  int    eBooleanIndex, padColor, padOpacity;
+  PadSettings() : dTop(30), dBot(25.8), dHeight(5), dLength(40), dCount(1),
+                  dAngle(0), dOffset(0), dMargin(5), dMarginV(0), dDovAngle(55),
+                  tBotManual(false), tDovetail(true), tAutofit(true), tHandleOnly(false),
+                  tRemoveParams(true), tPreview(true), tShowHandle(false),
+                  eBooleanIndex(0), padColor(0), padOpacity(0) {}
+};
+
+static void SaveSettings(const PadSettings& s)
+{
+  try {
+    std::string p = SettingsPath();
+    FILE* fp = fopen(p.c_str(), "w");
+    if (!fp) return;
+    fprintf(fp, "dTop=%.6f\n",            s.dTop);
+    fprintf(fp, "dBot=%.6f\n",            s.dBot);
+    fprintf(fp, "dHeight=%.6f\n",         s.dHeight);
+    fprintf(fp, "dLength=%.6f\n",         s.dLength);
+    fprintf(fp, "dCount=%.6f\n",          s.dCount);
+    fprintf(fp, "dAngle=%.6f\n",          s.dAngle);
+    fprintf(fp, "dOffset=%.6f\n",         s.dOffset);
+    fprintf(fp, "dMargin=%.6f\n",         s.dMargin);
+    fprintf(fp, "dMarginV=%.6f\n",        s.dMarginV);
+    fprintf(fp, "dDovAngle=%.6f\n",       s.dDovAngle);
+    fprintf(fp, "tBotManual=%d\n",        s.tBotManual ? 1 : 0);
+    fprintf(fp, "tDovetail=%d\n",         s.tDovetail ? 1 : 0);
+    fprintf(fp, "tAutofit=%d\n",          s.tAutofit ? 1 : 0);
+    fprintf(fp, "tHandleOnly=%d\n",       s.tHandleOnly ? 1 : 0);
+    fprintf(fp, "tRemoveParams=%d\n",     s.tRemoveParams ? 1 : 0);
+    fprintf(fp, "tPreview=%d\n",          s.tPreview ? 1 : 0);
+    fprintf(fp, "tShowHandle=%d\n",       s.tShowHandle ? 1 : 0);
+    fprintf(fp, "eBooleanIndex=%d\n",     s.eBooleanIndex);
+    fprintf(fp, "padColor=%d\n",          s.padColor);
+    fprintf(fp, "padOpacity=%d\n",        s.padOpacity);
+    fclose(fp);
+  } catch (...) {}
+}
+
+static bool LoadSettings(PadSettings& s)
+{
+  try {
+    std::string p = SettingsPath();
+    FILE* fp = fopen(p.c_str(), "r");
+    if (!fp) return false;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+      char key[128] = {0}; double dv = 0; int iv = 0;
+      if (sscanf(line, "%127[^=]=%lf", key, &dv) == 2) {
+        std::string k(key);
+        if      (k == "dTop")      s.dTop = dv;
+        else if (k == "dBot")      s.dBot = dv;
+        else if (k == "dHeight")   s.dHeight = dv;
+        else if (k == "dLength")   s.dLength = dv;
+        else if (k == "dCount")    s.dCount = dv;
+        else if (k == "dAngle")    s.dAngle = dv;
+        else if (k == "dOffset")   s.dOffset = dv;
+        else if (k == "dMargin")   s.dMargin = dv;
+        else if (k == "dMarginV")  s.dMarginV = dv;
+        else if (k == "dDovAngle") s.dDovAngle = dv;
+        else if (k == "tBotManual")     s.tBotManual = (dv != 0);
+        else if (k == "tDovetail")      s.tDovetail = (dv != 0);
+        else if (k == "tAutofit")       s.tAutofit = (dv != 0);
+        else if (k == "tHandleOnly")    s.tHandleOnly = (dv != 0);
+        else if (k == "tRemoveParams")  s.tRemoveParams = (dv != 0);
+        else if (k == "tPreview")       s.tPreview = (dv != 0);
+        else if (k == "tShowHandle")    s.tShowHandle = (dv != 0);
+        else if (k == "eBooleanIndex")  s.eBooleanIndex = (int)dv;
+        else if (k == "padColor")       s.padColor = (int)dv;
+        else if (k == "padOpacity")     s.padOpacity = (int)dv;
+      }
+    }
+    fclose(fp);
+    return true;
+  } catch (...) { return false; }
+}
+// 把「实体颜色」和「透明度」应用到指定实体的 tag 上（特征 -> 实体）
+static void ApplyPadAppearanceToTag(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::BlockStyler::UIBlock* opacityBlk, tag_t featTag)
+{
+  if (featTag == NULL_TAG) return;
+  tag_t bodyTag = NULL_TAG;
+  try { if (UF_MODL_ask_feat_body(featTag, &bodyTag) != 0) bodyTag = featTag; } catch (...) { bodyTag = featTag; }
+  if (bodyTag == NULL_TAG) bodyTag = featTag;
+
+  // 颜色
+  if (colorBlk) {
+    try {
+      PropertyList* p = colorBlk->GetProperties();
+      if (p) {
+        std::vector<int> cv = p->GetIntegerVector("Value");
+        delete p;
+        {
+          Session* sL = Session::GetSession();
+          ListingWindow* lwL = sL ? sL->ListingWindow() : NULL;
+          if (lwL) lwL->WriteLine((std::string("APPEAR: color vec size=") + std::to_string((int)cv.size()) + (cv.empty() ? "" : (" v0=" + std::to_string(cv[0])))).c_str());
+        }
+        if (!cv.empty() && cv[0] > 0) {
+          int cc = cv[0];
+          if (cc < 1)   cc = 1;
+          if (cc > 216) cc = 216;
+          UF_OBJ_set_color(bodyTag, cc);
+        }
+      }
+    } catch (...) {}
+  }
+
+  // 透明度 0..100
+  if (opacityBlk) {
+    try {
+      PropertyList* p2 = opacityBlk->GetProperties();
+      if (p2) {
+        int op = p2->GetInteger("Value");
+        delete p2;
+        if (op < 0)   op = 0;
+        if (op > 100) op = 100;
+        {
+          Session* sT = Session::GetSession();
+          ListingWindow* lwT = sT ? sT->ListingWindow() : NULL;
+          if (lwT) lwT->WriteLine((std::string("APPEAR: translucency=") + std::to_string(op) + " bodyTag=" + std::to_string((long)bodyTag)).c_str());
+        }
+        UF_OBJ_set_translucency(bodyTag, op);
+      }
+    } catch (...) {}
+  }
+}
+
+// 刷新已存在预览实体的外观（不重建几何，实时生效）
+static void RefreshPadAppearance(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::BlockStyler::UIBlock* opacityBlk)
+{
+  for (size_t i = 0; i < gPreviewTags.size(); ++i)
+    ApplyPadAppearanceToTag(colorBlk, opacityBlk, gPreviewTags[i]);
+}
+
+// 生成后调用（Feature 重载）
+static void ApplyPadAppearance(NXOpen::BlockStyler::UIBlock* colorBlk, NXOpen::BlockStyler::UIBlock* opacityBlk, NXOpen::Features::Feature* feat)
+{
+  if (!feat) return;
+  ApplyPadAppearanceToTag(colorBlk, opacityBlk, feat->Tag());
+}
 
   bool BuildFrameFromFace(TaggedObject* obj, double flipSign, Frame& f, ListingWindow* lw)
   {
@@ -293,6 +472,7 @@ namespace {
       char nm[64]; std::snprintf(nm, sizeof(nm), gIsPreview ? "PRR_%d" : "PAD_%d", idx);
       try { feat->SetName(nm); } catch (...) {}
       gPreviewTags.push_back(feat->Tag());
+      ApplyPadAppearance(gPadColorBlk, gPadOpacityBlk, feat);
       if (boolType != 0) return ApplyBoolean(part, target, feat, boolType, err);
       return true;
     }
@@ -357,6 +537,7 @@ namespace {
       char nm[64]; std::snprintf(nm, sizeof(nm), gIsPreview ? "PRE_%d" : "PAD_%d", idx);
       try { feat->SetName(nm); } catch (...) {}
       gPreviewTags.push_back(feat->Tag());
+      ApplyPadAppearance(gPadColorBlk, gPadOpacityBlk, feat);
 
       // 隐藏截面曲线，避免图形区一堆绿线
       try {
@@ -422,11 +603,15 @@ private:
   UIBlock* tPreview;
   UIBlock* tHandleOnly;
   UIBlock* tShowHandle;
+  UIBlock* dDovAngle;
+  UIBlock* padColor;
+  UIBlock* padOpacity;
 
   // 预览状态
   Session::UndoMarkId mPrevMark;
   bool mHasPreview;
   bool GenerateAll();
+  void CollectSettings(PadSettings& st);
   bool mQuiet;   // 预览时压制日志
   bool mUsePoint;      // true=用指定点，false=用方位手柄
   bool mHandleTouched; // 用户是否真的拖过手柄
@@ -511,6 +696,11 @@ void ChuckPadDialog::initialize_cb()
     tPreview  = theDialog->TopBlock()->FindBlock("tPreview");
     tHandleOnly = theDialog->TopBlock()->FindBlock("tHandleOnly");
     tShowHandle = theDialog->TopBlock()->FindBlock("tShowHandle");
+    dDovAngle = theDialog->TopBlock()->FindBlock("dDovAngle");
+    padColor  = theDialog->TopBlock()->FindBlock("padColor");
+    padOpacity = theDialog->TopBlock()->FindBlock("padOpacity");
+    gPadColorBlk = padColor;
+    gPadOpacityBlk = padOpacity;
 
     // 标题强制（dlx 的 title 属性 NX 不认，走 BlockProperties）
     try {
@@ -545,6 +735,59 @@ void ChuckPadDialog::initialize_cb()
         if (pp) { pp->SetLogical("Enable", true); delete pp; }
       } catch (...) {}
     }
+
+    // ===== 加载上次保存的参数（覆盖上面的默认值） =====
+    {
+      PadSettings st;
+      if (LoadSettings(st))
+      {
+        struct D { UIBlock* b; double v; };
+        D ds[] = { {dTop,st.dTop}, {dBot,st.dBot}, {dHeight,st.dHeight}, {dLength,st.dLength},
+                   {dCount,st.dCount}, {dAngle,st.dAngle}, {dOffset,st.dOffset},
+                   {dMargin,st.dMargin}, {dMarginV,st.dMarginV}, {dDovAngle,st.dDovAngle} };
+        for (int k = 0; k < (int)(sizeof(ds)/sizeof(ds[0])); ++k)
+          if (ds[k].b) { try { PropertyList* q = ds[k].b->GetProperties(); q->SetDouble("Value", ds[k].v); delete q; } catch (...) {} }
+
+        struct T { UIBlock* b; bool v; };
+        T ts[] = { {tBotManual,st.tBotManual}, {tDovetail,st.tDovetail}, {tAutofit,st.tAutofit},
+                   {tHandleOnly,st.tHandleOnly}, {tRemoveParams,st.tRemoveParams},
+                   {tPreview,st.tPreview}, {tShowHandle,st.tShowHandle} };
+        for (int k = 0; k < (int)(sizeof(ts)/sizeof(ts[0])); ++k)
+          if (ts[k].b) { try { PropertyList* q = ts[k].b->GetProperties(); q->SetLogical("Value", ts[k].v); delete q; } catch (...) {} }
+
+        // 布尔操作枚举
+        if (eBoolean) {
+          try {
+            const char* nm2[] = {"Create Only","Unite","Subtract","Intersect"};
+            int ix = st.eBooleanIndex; if (ix < 0) ix = 0; if (ix > 3) ix = 3;
+            PropertyList* q = eBoolean->GetProperties();
+            q->SetEnumAsString("Value", nm2[ix]);
+            delete q;
+          } catch (...) {}
+        }
+
+        // 透明度
+        if (padOpacity) { try { PropertyList* q = padOpacity->GetProperties(); q->SetInteger("Value", st.padOpacity); delete q; } catch (...) {} }
+        // 颜色
+        if (padColor && st.padColor > 0) {
+          try {
+            PropertyList* q = padColor->GetProperties();
+            if (q) {
+              std::vector<int> cvv;
+              cvv.push_back(st.padColor);
+              q->SetIntegerVector("Value", cvv);
+              delete q;
+            }
+          } catch (...) {}
+        }
+
+        {
+          Session* s2 = Session::GetSession();
+          ListingWindow* lw2 = s2 ? s2->ListingWindow() : NULL;
+          if (lw2) lw2->WriteLine("SETTINGS: loaded from ChuckPad.cfg");
+        }
+      }
+    }
   }
   catch (std::exception& ex)
   {
@@ -558,6 +801,8 @@ void ChuckPadDialog::dialogShown_cb()
     Session* sV = Session::GetSession();
     ListingWindow* lwV = sV ? sV->ListingWindow() : NULL;
     if (lwV) { if (!lwV->IsOpen()) lwV->Open(); lwV->WriteLine("########## BUILD v2026-12-06-CLEANUP ##########"); }
+    // [已回退] Win32 改标题会导致 NX 卡死，见 HANDOFF 记录
+
     // dialogShown 时再压一次手柄（initialize 时控件可能还没建好）
     if (orient) {
       SpecifyOrientation* soD = dynamic_cast<SpecifyOrientation*>(orient);
@@ -578,6 +823,12 @@ int ChuckPadDialog::update_cb(UIBlock* block)
     // 识别触发更新的控件
     NXString srcName = block ? block->Name() : NXString("");
     const char* srcEarly = srcName.GetText();
+    // 「实体颜色」/「透明度」变化 → 只刷外观，绝不能走到 ClearPreviewTags（否则实体被删 = 隐身）
+    if (srcEarly && (std::strcmp(srcEarly, "padColor") == 0 || std::strcmp(srcEarly, "padOpacity") == 0))
+    {
+      RefreshPadAppearance(gPadColorBlk, gPadOpacityBlk);
+      return 0;
+    }
     // 除了"生成实体"按钮，其它任何触发都先清掉上一批预览
     if (!srcEarly || std::strcmp(srcEarly, "bApplyNow") != 0)
     {
@@ -620,19 +871,55 @@ int ChuckPadDialog::update_cb(UIBlock* block)
       {
         PropertyList* p1 = dTop->GetProperties();    double wv = p1->GetDouble("Value"); delete p1;
         PropertyList* p2 = dHeight->GetProperties(); double hv = p2->GetDouble("Value"); delete p2;
-        double bv = wv - 2.0 * hv / std::tan(55.0 * PI_D / 180.0);
+        double dovA = ReadDovAngle(dDovAngle);
+        double bv = wv - 2.0 * hv / std::tan(dovA * PI_D / 180.0);
         if (bv < 0.1) bv = 0.1;
         PropertyList* p3 = dBot->GetProperties(); p3->SetDouble("Value", bv); delete p3;
       }
     }
 
+    // 「燕尾角度」与「自动适配面尺寸」互斥
+    //   勾自动适配  -> 燕尾角度变灰（强制国标 55°）
+    //   改燕尾角度  -> 取消自动适配勾选，燕尾角度恢复可用
+    if (src && std::strcmp(src, "tAutofit") == 0)
+    {
+      bool ao = false;
+      if (tAutofit) { PropertyList* q = tAutofit->GetProperties(); ao = q->GetLogical("Value"); delete q; }
+      if (dDovAngle) {
+        try {
+          // 顺序很重要：先写值，再灰化（灰化后 SetDouble 会被控件拒绝）
+          if (ao) {
+            PropertyList* qv = dDovAngle->GetProperties();
+            if (qv) { qv->SetDouble("Value", 55.0); delete qv; }   // 显示实际使用的国标角度
+          }
+          PropertyList* qs = dDovAngle->GetProperties();
+          if (qs) { qs->SetLogical("Sensitivity", !ao); delete qs; }
+        } catch (...) {}
+      }
+    }
+    if (src && std::strcmp(src, "dDovAngle") == 0)
+    {
+      if (tAutofit) {
+        try {
+          PropertyList* q3 = tAutofit->GetProperties();
+          if (q3) { q3->SetLogical("Value", false); delete q3; }
+        } catch (...) {}
+      }
+      if (dDovAngle) {
+        try {
+          PropertyList* q4 = dDovAngle->GetProperties();
+          if (q4) { q4->SetLogical("Sensitivity", true); delete q4; }
+        } catch (...) {}
+      }
+    }
     // 选面 / 角度 / 留边距 / 高度 变化 → 重算自动尺寸
     const bool needAuto =
         (src && (std::strcmp(src, "faceSel") == 0 ||
                  std::strcmp(src, "dAngle")  == 0 ||
                  std::strcmp(src, "dMargin") == 0 ||
                  std::strcmp(src, "dMarginV")== 0 ||
-                 std::strcmp(src, "tAutofit")== 0));
+                 std::strcmp(src, "tAutofit")== 0 ||
+                 std::strcmp(src, "dDovAngle") == 0));
     if (needAuto)
     {
       const bool isFaceSel = (src && std::strcmp(src, "faceSel") == 0);
@@ -679,7 +966,8 @@ int ChuckPadDialog::update_cb(UIBlock* block)
                 h = curH;
               }
               // 国标燕尾 55°：顶宽(外端)大，底宽(根部)小 => 底宽 = 顶宽 - 2*H/tan(55°)
-              double b = w - 2.0 * h / std::tan(55.0 * PI_D / 180.0);
+              double dovA2 = 55.0;   // 自动适配固定按国标 55°
+              double b = w - 2.0 * h / std::tan(dovA2 * PI_D / 180.0);
               if (b < 0.5) b = 0.5;
               if (dTop)    { PropertyList* q = dTop->GetProperties();    q->SetDouble("Value", w); delete q; }
               if (dLength) { PropertyList* q = dLength->GetProperties(); q->SetDouble("Value", l); delete q; }
@@ -811,8 +1099,50 @@ bool ChuckPadDialog::enableOk_cb()
   return true;
 }
 
+
+// 从当前控件读出所有参数，供保存
+void ChuckPadDialog::CollectSettings(PadSettings& st)
+{
+  struct D { UIBlock* b; double* out; };
+  D ds[] = { {dTop,&st.dTop}, {dBot,&st.dBot}, {dHeight,&st.dHeight}, {dLength,&st.dLength},
+             {dCount,&st.dCount}, {dAngle,&st.dAngle}, {dOffset,&st.dOffset},
+             {dMargin,&st.dMargin}, {dMarginV,&st.dMarginV}, {dDovAngle,&st.dDovAngle} };
+  for (int k = 0; k < (int)(sizeof(ds)/sizeof(ds[0])); ++k)
+    if (ds[k].b) { try { PropertyList* q = ds[k].b->GetProperties(); *(ds[k].out) = q->GetDouble("Value"); delete q; } catch (...) {} }
+
+  struct T { UIBlock* b; bool* out; };
+  T ts[] = { {tBotManual,&st.tBotManual}, {tDovetail,&st.tDovetail}, {tAutofit,&st.tAutofit},
+             {tHandleOnly,&st.tHandleOnly}, {tRemoveParams,&st.tRemoveParams},
+             {tPreview,&st.tPreview}, {tShowHandle,&st.tShowHandle} };
+  for (int k = 0; k < (int)(sizeof(ts)/sizeof(ts[0])); ++k)
+    if (ts[k].b) { try { PropertyList* q = ts[k].b->GetProperties(); *(ts[k].out) = q->GetLogical("Value"); delete q; } catch (...) {} }
+
+  // 布尔操作：按名字映射回索引
+  if (eBoolean) {
+    try {
+      PropertyList* q = eBoolean->GetProperties();
+      NXString s = q->GetEnumAsString("Value");
+      delete q;
+      const char* nm2[] = {"Create Only","Unite","Subtract","Intersect"};
+      std::string cur = s.GetText() ? s.GetText() : "";
+      st.eBooleanIndex = 0;
+      for (int k = 0; k < 4; ++k) if (cur == nm2[k]) { st.eBooleanIndex = k; break; }
+    } catch (...) {}
+  }
+
+  if (padOpacity) { try { PropertyList* q = padOpacity->GetProperties(); st.padOpacity = q->GetInteger("Value"); delete q; } catch (...) {} }
+  if (padColor) {
+    try {
+      PropertyList* q = padColor->GetProperties();
+      std::vector<int> cv = q->GetIntegerVector("Value");
+      delete q;
+      if (!cv.empty()) st.padColor = cv[0];
+    } catch (...) {}
+  }
+}
 int ChuckPadDialog::cancel_cb()
 {
+  { PadSettings st; CollectSettings(st); SaveSettings(st); }   // 取消也记住参数
   try
   {
     ClearPreviewTags();
@@ -978,6 +1308,9 @@ int ChuckPadDialog::apply_cb()
 
     if (std::fabs(angle) > 1e-9) RotateFrame(frame, angle);
 
+    // 记录不含 offset 的基准位置：mLastPadPos 只能存这个，否则每次预览都会累积偏移
+    const Point3d baseOrigin = frame.origin;
+
     // 沿法向整体平移：正值外移（离开面），负值嵌入
     if (std::fabs(offN) > 1e-9)
     {
@@ -1057,7 +1390,7 @@ int ChuckPadDialog::apply_cb()
     if (lw && !mQuiet) lw->WriteLine((std::string("done: ") + num(cnt - fails) + " created, " + num(fails) + " failed").c_str());
     if (fails == 0 && cnt > 0)
     {
-      mLastPadPos = frame.origin;   // 记住本批凸台的底部中心
+      mLastPadPos = baseOrigin;     // 记住不含 offset 的基准位置（避免累积偏移）
       mHasLastPad = true;
       if (!mIsPreview) {            // 只有"应用/确定"才转正，预览不转正
         gPreviewTags.clear();
@@ -1099,6 +1432,7 @@ int ChuckPadDialog::apply_cb()
 
 int ChuckPadDialog::ok_cb()
 {
+  { PadSettings st; CollectSettings(st); SaveSettings(st); }   // 记住本次参数
   // 预览结果直接保留：清掉标记，让 cancel 不再撤销
   mHasPreview = false;
   // 若预览关闭，则需要真正生成一次
@@ -1130,6 +1464,32 @@ extern "C" DllExport void ufusr(char* param, int* retcod, int param_len)
   }
   delete theChuckPad;
   theChuckPad = NULL;
+}
+
+//------------------------------------------------------------------------------
+// 菜单注册：DLL 放在 startup 目录时，NX 启动会自动调用 ufsta
+static UF_MB_cb_status_t ChuckPad_MenuAction(
+    UF_MB_widget_t w, UF_MB_data_t data, UF_MB_activated_button_p_t button)
+{
+  (void)w; (void)data; (void)button;
+  int rc = 0;
+  ufusr(NULL, &rc, 0);
+  return UF_MB_CB_CONTINUE;
+}
+
+static UF_MB_action_t gChuckPadActions[] =
+{
+  { const_cast<char*>("CHUCKPAD_RUN"), { ChuckPad_MenuAction, NULL } },
+  { NULL, { NULL, NULL } }
+};
+
+extern "C" DllExport void ufsta(char* param, int* retcod, int param_len)
+{
+  (void)param; (void)param_len;
+  if (retcod) *retcod = 0;
+  if (UF_initialize() != 0) { if (retcod) *retcod = 1; return; }
+  UF_MB_add_actions(gChuckPadActions);
+  UF_terminate();
 }
 
 extern "C" DllExport int ufusr_ask_unload()
