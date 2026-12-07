@@ -4,6 +4,16 @@ Siemens NX 2312 的 C++ 二次开发插件。在任意面上生成燕尾 / 矩�
 
 **当前版本：v2.0.1**
 
+## 下载
+
+| 方式 | 链接 |
+|---|---|
+| **安装包（推荐）** | [ChuckPad_v2.0.1.zip](https://github.com/MJRweb/nx-plugin/releases/download/v2.0.1/ChuckPad_v2.0.1.zip) |
+| **发布页面** | [Releases](https://github.com/MJRweb/nx-plugin/releases) |
+| 源码 | [Clone 仓库](https://github.com/MJRweb/nx-plugin) |
+
+**安装包里含一键安装脚本，解压后双击 `install.bat` 即可。**
+
 > 本项目与 Siemens 无关，不含任何 Siemens 代码或文档。使用需自行持有 NX 有效许可。
 
 ## 功能
